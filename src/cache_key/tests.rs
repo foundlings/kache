@@ -6730,6 +6730,7 @@ fn workspace_test_roots() -> WorkspaceRoots {
         canonical_target: PathBuf::from("/private/w/target"),
         out_dir: Some(PathBuf::from("/w/target/debug/build/kt-1/out")),
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     }
 }
@@ -7646,6 +7647,7 @@ fn the_guard_sees_only_the_files_its_walk_reaches() {
         target: root.join("target"),
         out_dir: Some(out.clone()),
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let covers = |sources: &[PathBuf]| guard_covers(sources, &roots);
@@ -7786,6 +7788,7 @@ fn the_workspace_guard_covers_everything_but_target_and_git() {
         canonical_target: root.join("target").canonicalize().unwrap(),
         out_dir: Some(root.join("target/debug/build/kt-1/out")),
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let hasher = FileHasher::new();
@@ -7841,6 +7844,7 @@ fn a_cargo_build_dir_in_the_workspace_counts_by_its_tag() {
         canonical_target: dir.path().join("target"),
         out_dir: Some(out.clone()),
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let hasher = FileHasher::new();
@@ -7966,6 +7970,7 @@ fn a_skipped_path_leaves_out_only_itself_not_its_name_elsewhere() {
         target: root.join("target"),
         out_dir: None,
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let hasher = FileHasher::new();
@@ -8003,6 +8008,7 @@ fn a_closure_reading_a_guard_excluded_directory_keeps_no_guard() {
         target: root.join("target"),
         out_dir: None,
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let sources = |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
@@ -8075,6 +8081,7 @@ fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
         canonical_target: root.join("target").canonicalize().unwrap(),
         out_dir: Some(root.join("target/debug/build/foo-1/out")),
         vendored_package: Some(root.join("third_party/rust/foo")),
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let hasher = FileHasher::new();
@@ -8151,6 +8158,7 @@ fn a_vendored_guard_moves_with_a_file_at_the_top_of_an_ancestor() {
         canonical_target: root.join("target"),
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     // Old times, so a name added beside the package moves them on any clock.
@@ -8195,6 +8203,7 @@ fn vendored_workspace(root: &Path) -> WorkspaceRoots {
         canonical_target: root.join("target"),
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     }
 }
@@ -8307,6 +8316,7 @@ fn a_vendored_guard_counts_an_unreadable_ancestor_file_as_unreadable() {
         canonical_target: root.join("target"),
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let hasher = FileHasher::new();
@@ -8416,6 +8426,7 @@ fn the_workspace_guard_gives_up_past_its_entry_budget() {
         canonical_target: root.join("target"),
         out_dir: None,
         vendored_package: None,
+        guard: GuardScope::Workspace,
         guard_excluded: Vec::new(),
     };
     let hasher = FileHasher::new();
@@ -25053,5 +25064,35 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
     assert_eq!(
         key.loose_coff.unwrap().finalize(),
         blake3::hash(b"firstloose-1bothloose-2trailer")
+    );
+}
+
+#[test]
+fn package_scoped_guard_reuses_an_unchanged_unit_after_a_sibling_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    write_file(&root.join("Cargo.toml"), "[workspace]\n");
+    write_file(&root.join("pkg/Cargo.toml"), "[package]\n");
+    write_file(&root.join("pkg/src/lib.rs"), "pub fn value() {}\n");
+    write_file(&root.join("sibling/src/lib.rs"), "pub fn other() {}\n");
+    let roots = WorkspaceRoots {
+        root: root.clone(),
+        cwd: String::new(),
+        canonical_root: root.canonicalize().unwrap(),
+        target: root.join("target"),
+        canonical_target: root.join("target"),
+        out_dir: None,
+        vendored_package: None,
+        guard: GuardScope::Package(root.join("pkg")),
+        guard_excluded: Vec::new(),
+    };
+    assert_eq!(roots.guard, GuardScope::Package(root.join("pkg")));
+    let hasher = FileHasher::new();
+    let before = workspace_tree_digest(&roots, &hasher).unwrap();
+    write_file(&root.join("sibling/src/lib.rs"), "pub fn other() { 1; }\n");
+    assert_eq!(
+        workspace_tree_digest(&roots, &hasher).unwrap(),
+        before,
+        "a sibling edit must not invalidate this package's guard"
     );
 }

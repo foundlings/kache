@@ -3407,9 +3407,17 @@ pub(crate) struct WorkspaceRoots {
     /// The package directory, for a vendored package ([`is_vendored_package`]):
     /// its guard is the package, not the workspace.
     pub(crate) vendored_package: Option<PathBuf>,
+    /// Tree covered by a workspace unit's guard.
+    pub(crate) guard: GuardScope,
     /// Directory names the workspace guard leaves out at any depth
     /// ([`workspace_guard_excluded`]).
     pub(crate) guard_excluded: Vec<std::ffi::OsString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuardScope {
+    Workspace,
+    Package(PathBuf),
 }
 
 impl WorkspaceRoots {
@@ -3496,6 +3504,7 @@ fn workspace_roots_in(
             .map(|path| joined_under(Some(current_dir), Path::new(path))),
         vendored_package: vendored_source(args, manifest_dir, current_dir)
             .then(|| manifest_dir.to_path_buf()),
+        guard: GuardScope::Workspace,
         guard_excluded: workspace_guard_excluded(&root),
         root,
         target,
