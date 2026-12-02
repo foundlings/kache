@@ -25096,3 +25096,96 @@ fn package_scoped_guard_reuses_an_unchanged_unit_after_a_sibling_edit() {
         "a sibling edit must not invalidate this package's guard"
     );
 }
+
+fn package_scope_workspace(root: &Path) {
+    write_file(&root.join("Cargo.toml"), "[workspace]\n");
+    write_file(&root.join("pkg/Cargo.toml"), "[package]\n");
+    write_file(&root.join("pkg/src/lib.rs"), "pub fn value() {}\n");
+    write_file(&root.join("sibling/src/lib.rs"), "pub fn other() {}\n");
+}
+
+fn package_scope_roots(root: &Path) -> WorkspaceRoots {
+    WorkspaceRoots {
+        root: root.to_path_buf(),
+        cwd: String::new(),
+        canonical_root: root.to_path_buf(),
+        target: root.join("target"),
+        canonical_target: root.join("target"),
+        out_dir: None,
+        vendored_package: None,
+        guard: GuardScope::Package(root.join("pkg")),
+        guard_excluded: Vec::new(),
+    }
+}
+
+#[test]
+fn package_guard_scope_requires_the_exact_opt_in_value_and_an_in_workspace_package() {
+    let root = Path::new("/w");
+    let package = Path::new("/w/pkg");
+    let vars = |value: &str| {
+        vec![(
+            std::ffi::OsString::from(TREE_GUARD_SCOPE_ENV),
+            std::ffi::OsString::from(value),
+        )]
+    };
+    assert_eq!(
+        guard_scope_of(&vars("package"), package, root),
+        GuardScope::Package(package.to_path_buf())
+    );
+    assert_eq!(
+        guard_scope_of(&vars("workspace"), package, root),
+        GuardScope::Workspace
+    );
+    assert_eq!(guard_scope_of(&[], package, root), GuardScope::Workspace);
+    assert_eq!(
+        guard_scope_of(&vars("package"), Path::new("/elsewhere/pkg"), root),
+        GuardScope::Workspace
+    );
+}
+
+#[test]
+fn package_guard_only_covers_its_package_ancestor_files_and_out_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    package_scope_workspace(&root);
+    let mut roots = package_scope_roots(&root);
+    let out_dir = root.join("target/debug/build/pkg/out");
+    write_file(&out_dir.join("generated.rs"), "pub fn generated() {}\n");
+    roots.out_dir = Some(out_dir.clone());
+    let sources = |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
+
+    assert!(guard_covers(
+        &sources(&["pkg/Cargo.toml", "pkg/src/lib.rs", "Cargo.toml"]),
+        &roots
+    ));
+    assert!(!guard_covers(
+        &sources(&["pkg/src/lib.rs", "sibling/src/lib.rs"]),
+        &roots
+    ));
+    assert!(guard_covers(&[out_dir.join("generated.rs")], &roots));
+}
+
+#[test]
+fn package_guard_ignores_checkout_local_dot_dirs_but_keeps_sqlx_and_vendored_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first/workspace");
+    let second = dir.path().join("second/workspace");
+    package_scope_workspace(&first);
+    package_scope_workspace(&second);
+    write_file(&first.join(".jj/op_log"), "first checkout\n");
+    write_file(&second.join(".jj/op_log"), "second checkout\n");
+    write_file(&second.join(".claude/worktrees/current"), "");
+    write_file(&second.join(".mypy_cache/state"), "");
+    let hasher = FileHasher::new();
+    let digest = |root: &Path| workspace_tree_digest(&package_scope_roots(root), &hasher).unwrap();
+    assert_eq!(digest(&first), digest(&second));
+
+    write_file(&second.join(".sqlx/query.json"), "{}\n");
+    assert_ne!(digest(&first), digest(&second));
+
+    let vendored_digest =
+        |root: &Path| vendored_package_digest(&root.join("pkg"), None, root, &hasher).unwrap();
+    let before = vendored_digest(&first);
+    write_file(&first.join(".jj/op_log"), "changed checkout\n");
+    assert_ne!(vendored_digest(&first), before);
+}

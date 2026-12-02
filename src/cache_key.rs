@@ -3420,6 +3420,23 @@ pub(crate) enum GuardScope {
     Package(PathBuf),
 }
 
+/// Opt in to a unit's package-only guard with the value `package`.
+pub(crate) const TREE_GUARD_SCOPE_ENV: &str = "KACHE_TREE_GUARD_SCOPE";
+
+fn guard_scope_of(
+    vars: &[(std::ffi::OsString, std::ffi::OsString)],
+    manifest_dir: &Path,
+    root: &Path,
+) -> GuardScope {
+    if env_var_in(vars, TREE_GUARD_SCOPE_ENV).is_some_and(|value| value == "package")
+        && manifest_dir.starts_with(root)
+    {
+        GuardScope::Package(manifest_dir.to_path_buf())
+    } else {
+        GuardScope::Workspace
+    }
+}
+
 impl WorkspaceRoots {
     /// Where this invocation puts a record's relative entries.
     fn places(&self) -> Option<Places<'_>> {
@@ -3504,7 +3521,7 @@ fn workspace_roots_in(
             .map(|path| joined_under(Some(current_dir), Path::new(path))),
         vendored_package: vendored_source(args, manifest_dir, current_dir)
             .then(|| manifest_dir.to_path_buf()),
-        guard: GuardScope::Workspace,
+        guard: guard_scope_of(vars, manifest_dir, &root),
         guard_excluded: workspace_guard_excluded(&root),
         root,
         target,
@@ -3636,6 +3653,15 @@ fn workspace_tree_digest(
             file_hasher,
         );
     }
+    if let GuardScope::Package(package) = &workspace.guard {
+        return vendored_package_digest_with_dot_dirs(
+            package,
+            workspace.out_dir.as_deref(),
+            &workspace.root,
+            DotDirs::Data,
+            file_hasher,
+        );
+    }
     workspace_tree_digest_within(workspace, file_hasher, CRATE_TREE_MAX_ENTRIES)
 }
 
@@ -3698,6 +3724,22 @@ fn vendored_package_digest(
     workspace_root: &Path,
     file_hasher: &FileHasher<'_>,
 ) -> Option<String> {
+    vendored_package_digest_with_dot_dirs(
+        package,
+        out_dir,
+        workspace_root,
+        DotDirs::All,
+        file_hasher,
+    )
+}
+
+fn vendored_package_digest_with_dot_dirs(
+    package: &Path,
+    out_dir: Option<&Path>,
+    workspace_root: &Path,
+    dot_dirs: DotDirs,
+    file_hasher: &FileHasher<'_>,
+) -> Option<String> {
     let mut roots = vec![TreeRoot::new(
         package.to_path_buf(),
         b"vendored_package",
@@ -3715,17 +3757,36 @@ fn vendored_package_digest(
         fold_field(
             &mut hasher,
             b"ancestor:",
-            ancestor_top_digest(directory, file_hasher)?.as_bytes(),
+            ancestor_top_digest(directory, dot_dirs, file_hasher)?.as_bytes(),
         );
         ancestor = directory.parent();
     }
     Some(hasher.finalize().to_hex().to_string())
 }
 
+#[derive(Clone, Copy)]
+enum DotDirs {
+    All,
+    Data,
+}
+
+impl DotDirs {
+    fn reads(self, name: &OsStr) -> bool {
+        match self {
+            Self::All => true,
+            Self::Data => name == OsStr::new(".sqlx"),
+        }
+    }
+}
+
 /// The files, symlinks and dot-directories (less `.git`, of either kind) at the top of
 /// `directory`, by name and content. A symlink to a file counts by its
 /// target and by the content read through it.
-fn ancestor_top_digest(directory: &Path, file_hasher: &FileHasher<'_>) -> Option<String> {
+fn ancestor_top_digest(
+    directory: &Path,
+    dot_dirs: DotDirs,
+    file_hasher: &FileHasher<'_>,
+) -> Option<String> {
     // The guard's walk of the files and symlinks read here, and of the
     // directory's own times, taken before the listing: a name that appears
     // after the stamp, or comes and goes before the record is written, moves
@@ -3796,7 +3857,8 @@ fn ancestor_top_digest(directory: &Path, file_hasher: &FileHasher<'_>) -> Option
             Ok(metadata)
                 if metadata.is_dir()
                     && name.as_encoded_bytes().starts_with(b".")
-                    && name != ".git" =>
+                    && name != ".git"
+                    && dot_dirs.reads(&name) =>
             {
                 let roots = vec![TreeRoot::new(path.clone(), b"dot_dir", &[])];
                 format!(
@@ -8179,7 +8241,38 @@ fn guard_covers(sources: &[PathBuf], workspace: &WorkspaceRoots) -> bool {
                 &[]
             };
             walk_reaches(root, &below, skips_build_dirs, excluded, &mut entered)
+                && package_scope_sees(root, &below, workspace)
         })
+    })
+}
+
+/// A package guard covers the package, `OUT_DIR`, and files at the top of
+/// each ancestor directory between the package and workspace root.
+fn package_scope_sees(root: &Path, below: &str, workspace: &WorkspaceRoots) -> bool {
+    let GuardScope::Package(package) = &workspace.guard else {
+        return true;
+    };
+    if workspace
+        .out_dir
+        .as_deref()
+        .is_some_and(|out_dir| root == out_dir)
+    {
+        return true;
+    }
+    let mut path = root.to_path_buf();
+    for component in Path::new(below).components() {
+        match component {
+            std::path::Component::Normal(name) => path.push(name),
+            std::path::Component::ParentDir if !path.pop() => return false,
+            std::path::Component::ParentDir => {}
+            _ => {}
+        }
+    }
+    if path.starts_with(package) {
+        return true;
+    }
+    path.parent().is_some_and(|directory| {
+        directory.starts_with(&workspace.root) && package.starts_with(directory)
     })
 }
 

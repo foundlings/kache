@@ -1472,6 +1472,47 @@ fn a_workspace_unit_with_a_proc_macro_predicts_in_its_own_checkout() {
     assert_eq!(warm.dep_info_runs, 0);
 }
 
+/// A package-scoped guard reuses a proc-macro record across checkouts when
+/// only an unrelated workspace member changes, and rejects it when this
+/// package changes.
+#[test]
+fn a_package_scoped_guard_ignores_a_sibling_member_edit() {
+    build_kache();
+    let mut unit = WorkspaceUnit::new(true).with_lib("pm::answer!();\npub const VALUE: u8 = 0;\n");
+    unit.env.push(("KACHE_TREE_GUARD_SCOPE", "package".into()));
+    let a = unit.checkout("a");
+    let b = unit.checkout("b");
+    for checkout in [&a, &b] {
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"kt\", \"other\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(checkout.join("other/src")).unwrap();
+        std::fs::write(
+            checkout.join("other/Cargo.toml"),
+            "[package]\nname = \"other\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            checkout.join("other/src/lib.rs"),
+            "pub const VALUE: u8 = 1;\n",
+        )
+        .unwrap();
+    }
+
+    assert_eq!(unit.build(&a, true, None).result, "miss");
+    std::fs::write(b.join("other/src/lib.rs"), "pub const VALUE: u8 = 2;\n").unwrap();
+    let sibling_edit = unit.build(&b, true, None);
+    assert_eq!(sibling_edit.result, "local_hit");
+    assert_eq!(sibling_edit.dep_info_runs, 0);
+
+    std::fs::write(b.join("kt/src/lib.rs"), "pub const VALUE: u8 = 3;\n").unwrap();
+    let package_edit = unit.build(&b, true, None);
+    assert_eq!(package_edit.result, "miss");
+    assert_eq!(package_edit.dep_info_runs, 1);
+}
+
 /// A cache inside the workspace, as GitLab CI requires of cached paths, is
 /// not part of the workspace guard: the store writes to it while the unit
 /// compiles, and the record must still carry the guard.
