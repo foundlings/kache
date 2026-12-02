@@ -50,26 +50,34 @@ fn the_scan_deadline_includes_its_boundary() {
 pub(crate) struct RunningProgram(std::process::Child);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROCESS_FIXTURE_ENV: &str = "KACHE_PROCESS_FIXTURE";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn process_fixture_keeps_the_target_open() {
+    if std::env::var_os(PROCESS_FIXTURE_ENV).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RunningProgram {
     pub(crate) fn start(target: &Path) -> Self {
         std::fs::create_dir_all(target).unwrap();
-        // Coreutils can dispatch by executable name in multicall builds.
         let executable = target.join("sleep");
-        let sleep = option_env!("KACHE_TEST_SLEEP").unwrap_or("/bin/sleep");
-        // A child writes the executable so another test thread cannot fork
-        // with its writable descriptor and make the next exec fail (ETXTBSY).
-        let copied = std::process::Command::new(Path::new(sleep).with_file_name("cp"))
-            .arg(sleep)
-            .arg(&executable)
-            .status()
-            .expect("start the packaged executable copier");
-        assert!(
-            copied.success(),
-            "copying the process fixture failed: {copied}"
-        );
+        std::fs::copy(
+            std::env::current_exe().expect("resolve the test executable"),
+            &executable,
+        )
+        .expect("copy the test executable into the target");
         let program = Self(
             std::process::Command::new(&executable)
-                .arg("60")
+                .args([
+                    "--exact",
+                    "target_processes::tests::process_fixture_keeps_the_target_open",
+                    "--nocapture",
+                ])
+                .env(PROCESS_FIXTURE_ENV, "1")
                 .spawn()
                 .unwrap(),
         );
