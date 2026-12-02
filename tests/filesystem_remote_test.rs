@@ -130,6 +130,9 @@ impl Client {
             .env_remove("KACHE_NAMESPACE")
             .env_remove("KACHE_BASE_DIR")
             .env_remove("KACHE_SOCKET_PATH")
+            // These tests exercise cross-checkout workspace closures, even
+            // when the developer opts into package-scoped guards globally.
+            .env("KACHE_TREE_GUARD_SCOPE", "workspace")
             .env_remove("RUSTC_WRAPPER")
             .env("CARGO_BUILD_RUSTC_WRAPPER", "")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
