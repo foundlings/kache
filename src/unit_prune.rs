@@ -32,11 +32,9 @@
 //!   there goes only when its hash matches the unit and its name matches the
 //!   unit's crate or one of the targets its fingerprint records.
 //!
-//! Every lock Cargo takes in a profile directory is held while its units are
-//! removed, so a build waits rather than lose a unit it just found fresh. The
-//! fingerprint goes first, so a removal cut short leaves outputs Cargo
-//! rebuilds rather than a fingerprint it trusts. A unit that is needed after
-//! all is restored from the cache or compiled again.
+//! Profile locks protect the stale check and moving an unused unit aside.
+//! Recursive sizing and deletion happen after locks are released; a build
+//! that needs an aside unit rebuilds it or restores it from the cache.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -619,9 +617,9 @@ pub(crate) fn preview(
     for profile in profiles(target_dir) {
         let outputs = outputs(&profile);
         for unit in units(&profile) {
-            if let Some((_, bytes)) = stale(&unit, &outputs, armed) {
+            if let Some(parts) = stale(&unit, &outputs, armed) {
                 unused.units += 1;
-                unused.bytes += bytes;
+                unused.bytes += parts.iter().map(|part| size(part)).sum::<u64>();
             } else {
                 unused.used += 1;
             }
@@ -630,25 +628,31 @@ pub(crate) fn preview(
     unused
 }
 
-/// The parts of `unit` and their bytes, when no build used it since `armed`.
-fn stale(unit: &Unit, outputs: &Outputs, armed: SystemTime) -> Option<(Vec<PathBuf>, u64)> {
+/// The parts of `unit` when no build used it since `armed`.
+fn stale(unit: &Unit, outputs: &Outputs, armed: SystemTime) -> Option<Vec<PathBuf>> {
     if used_since(&unit.fingerprint(), armed) {
         return None;
     }
-    let parts = unit.parts(outputs);
-    let bytes = parts.iter().map(|part| size(part)).sum();
-    Some((parts, bytes))
+    Some(unit.parts(outputs))
 }
 
-/// Hold every profile before removing or re-arming units. A partial pass must
-/// not reset a used unit's access time while keeping the old arming record.
-/// `false` when any profile is busy, with every unit left untouched. The
-/// unused units go next; then `before_arming` decides whether the rest are
-/// armed again, and `false` from it leaves them as they are.
+/// Hold every profile while checking, staging, and re-arming units. A partial
+/// pass must not reset a used unit's access time while keeping the old arming
+/// record. `false` when any profile is busy, with every unit left untouched.
+/// Recursive sizing and deletion run only after Cargo's locks are released.
 fn sweep(
     target_dir: &Path,
     armed: Option<SystemTime>,
     before_arming: impl FnOnce() -> bool,
+) -> (Pruned, bool) {
+    sweep_with_remove(target_dir, armed, before_arming, remove)
+}
+
+fn sweep_with_remove(
+    target_dir: &Path,
+    armed: Option<SystemTime>,
+    before_arming: impl FnOnce() -> bool,
+    mut remove_parts: impl FnMut(&[PathBuf]) -> std::io::Result<()>,
 ) -> (Pruned, bool) {
     let mut pruned = Pruned::default();
     let mut held = Vec::new();
@@ -659,13 +663,13 @@ fn sweep(
         held.push((profile, locks));
     }
     let mut kept = Vec::new();
+    let mut staged: Vec<Vec<(PathBuf, PathBuf)>> = Vec::new();
     for (profile, _locks) in &held {
         let outputs = outputs(profile);
         for unit in units(profile) {
-            if let Some((parts, bytes)) = armed.and_then(|armed| stale(&unit, &outputs, armed)) {
-                if remove(&parts).is_ok() {
-                    pruned.units += 1;
-                    pruned.bytes += bytes;
+            if let Some(parts) = armed.and_then(|armed| stale(&unit, &outputs, armed)) {
+                if let Some(staged_parts) = stage_parts(&parts) {
+                    staged.push(staged_parts);
                 }
                 continue;
             }
@@ -675,13 +679,54 @@ fn sweep(
             kept.push(unit.fingerprint());
         }
     }
-    if !before_arming() {
-        return (pruned, false);
+    let complete = before_arming();
+    if complete {
+        for fingerprint in kept {
+            arm(&fingerprint);
+        }
     }
-    for fingerprint in kept {
-        arm(&fingerprint);
+    drop(held);
+    pruned = pruned + remove_staged_units(staged, &mut remove_parts);
+    (pruned, complete)
+}
+
+/// Rename one stale unit while Cargo's profile locks are held. Tree sizing and
+/// recursive deletion happen later, after those locks are released.
+fn stage_parts(parts: &[PathBuf]) -> Option<Vec<(PathBuf, PathBuf)>> {
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let aside = part.with_file_name(format!(
+            ".kache-gc-{}-{index}-{}",
+            std::process::id(),
+            blake3::hash(part.as_os_str().as_encoded_bytes()).to_hex()
+        ));
+        if std::fs::symlink_metadata(&aside).is_ok() || std::fs::rename(part, &aside).is_err() {
+            for (original, aside) in staged.iter().rev() {
+                if let Err(error) = std::fs::rename(aside, original) {
+                    tracing::error!(?error, ?original, "restoring unstaged Cargo unit");
+                }
+            }
+            return None;
+        }
+        staged.push((part.clone(), aside));
     }
-    (pruned, true)
+    Some(staged)
+}
+
+fn remove_staged_units(
+    staged_units: Vec<Vec<(PathBuf, PathBuf)>>,
+    remove_parts: &mut impl FnMut(&[PathBuf]) -> std::io::Result<()>,
+) -> Pruned {
+    let mut pruned = Pruned::default();
+    for parts in staged_units {
+        let asides: Vec<_> = parts.iter().map(|(_, aside)| aside.clone()).collect();
+        let bytes = asides.iter().map(|part| size(part)).sum::<u64>();
+        if remove_parts(&asides).is_ok() {
+            pruned.units += 1;
+            pruned.bytes += bytes;
+        }
+    }
+    pruned
 }
 
 /// Whether a fingerprint's target file names an executable target: a test
@@ -785,28 +830,28 @@ fn may_remove_superseded(target_dir: &Path, keep: usize) -> bool {
 /// directory without Cargo's tag. A build removed that is needed again is
 /// built or restored from the cache.
 pub(crate) fn prune_superseded(cache_dir: &Path, target_dir: &Path, keep: usize) -> Pruned {
-    let mut pruned = Pruned::default();
+    let pruned = Pruned::default();
     if !may_remove_superseded(target_dir, keep) {
         return pruned;
     }
     let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir, target_dir) else {
         return pruned;
     };
+    let mut staged = Vec::new();
     for profile in profiles(target_dir) {
-        let Some(_locks) = hold(&profile) else {
+        let Some(locks) = hold(&profile) else {
             continue;
         };
         let outputs = outputs(&profile);
         for unit in superseded(executable_builds(&profile, &outputs), keep) {
             let parts = unit.parts(&outputs);
-            let bytes = parts.iter().map(|part| size(part)).sum::<u64>();
-            if remove(&parts).is_ok() {
-                pruned.units += 1;
-                pruned.bytes += bytes;
+            if let Some(staged_parts) = stage_parts(&parts) {
+                staged.push(staged_parts);
             }
         }
+        drop(locks);
     }
-    pruned
+    pruned + remove_staged_units(staged, &mut remove)
 }
 
 /// What [`prune_superseded`] would remove. Reads only, and takes no lock.
