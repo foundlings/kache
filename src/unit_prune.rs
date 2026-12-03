@@ -1779,6 +1779,34 @@ mod tests {
     }
 
     #[test]
+    fn stale_unit_deletion_releases_cargo_locks_before_walking_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let profile = target.join("debug");
+        per_unit_profile(&profile);
+        set_times(&profile, ago(60));
+        let mut removed = 0;
+
+        let (pruned, complete) = sweep_with_remove(
+            &target,
+            Some(ago(5)),
+            || true,
+            |parts| {
+                assert!(
+                    hold(&profile).is_some(),
+                    "recursive deletion must not hold Cargo's profile locks"
+                );
+                removed += 1;
+                remove(parts)
+            },
+        );
+
+        assert!(complete);
+        assert!(pruned.units > 0);
+        assert_eq!(removed, pruned.units);
+    }
+
+    #[test]
     fn a_busy_profile_preserves_recent_use_in_every_profile() {
         for per_unit in [false, true] {
             let dir = tempfile::tempdir().unwrap();
