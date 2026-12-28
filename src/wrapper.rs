@@ -5,7 +5,7 @@ use kache_store::eviction::HeldBytesBudget;
 pub(crate) use kache_store::markers::*;
 use std::path::{Component, Path, PathBuf};
 
-use crate::args::{ExternDep, RustcArgs};
+use crate::args::RustcArgs;
 use crate::cache_key::FileHashStats;
 use crate::cache_key::FileHasher;
 use crate::compile;
@@ -250,12 +250,11 @@ fn reentered_after_deferred_compile(precompiled: bool, emitted_closure_waiting: 
     precompiled || emitted_closure_waiting
 }
 
-/// Whether an adaptive compile takes a slot in the scheduler's pool. A seed
-/// runs after a local and a remote miss, often as a full compile, so it waits
-/// for a slot like any other miss. The active and immediate lanes run before
-/// any key work, as passthroughs do.
+/// Active worktrees share compiler capacity even when they skip key lookup.
+/// An explicit passthrough keeps its existing scheduling policy.
 fn adaptive_lane_takes_permit(kind: crate::incremental_policy::LeaseKind) -> bool {
-    kind == crate::incremental_policy::LeaseKind::Seed
+    use crate::incremental_policy::LeaseKind;
+    matches!(kind, LeaseKind::Seed | LeaseKind::Active)
 }
 
 /// Whether this unit is refused caching outright: the compiler's own refusal
@@ -831,7 +830,12 @@ fn spawn_auto_gc_worker(config: &Config) {
 /// entry is flushed here and now. That costs what an inline fsync always
 /// cost, and it keeps a store that never sees a daemon from accumulating
 /// entries whose every hit re-reads them to verify.
-fn flush_or_hand_off_durability(config: &Config, store: &Store, cache_key: &str) {
+fn flush_or_hand_off_durability(
+    config: &Config,
+    store: &Store,
+    cache_key: &str,
+    put: &mut StorePutResult,
+) {
     let _trace = crate::phase_trace::phase("durability_flush");
     if !config.deferred_durability {
         return;
@@ -839,7 +843,7 @@ fn flush_or_hand_off_durability(config: &Config, store: &Store, cache_key: &str)
     if crate::transport::is_reachable(&config.socket_path()) {
         return;
     }
-    if let Err(error) = store.flush_entry_durability(cache_key) {
+    if let Err(error) = put.time_durability(|| store.flush_entry_durability(cache_key)) {
         tracing::debug!("durability flush failed for {cache_key}: {error:#}");
     }
 }
@@ -930,6 +934,13 @@ fn cc_memo_publishable(
     include_dirs_hold: impl FnOnce() -> bool,
 ) -> bool {
     clean && !inputs_changed && include_dirs_hold()
+}
+
+/// Whether the key still describes the compile that ran after it: not when
+/// an input moved, and not when the driver resolves a toolchain root
+/// differently. The driver is asked only when the inputs held.
+fn cc_key_outlived_compile(inputs_changed: bool, toolchain_moved: impl FnOnce() -> bool) -> bool {
+    inputs_changed || toolchain_moved()
 }
 
 /// Whether a clean compile may be stored: not when an input moved under it,
@@ -1219,7 +1230,7 @@ fn admit_scheduler_miss_with<T>(
     config: &Config,
     cache_key: &str,
     identity: FlightIdentity,
-    crate_name: &str,
+    weight_key: &str,
     is_link: bool,
     mut recheck: impl FnMut() -> Option<T>,
 ) -> (MissGuard, Option<T>) {
@@ -1232,7 +1243,7 @@ fn admit_scheduler_miss_with<T>(
             &config.cache_dir,
             true,
             &identity,
-            crate_name,
+            weight_key,
             is_link,
             config.test_lease.as_deref(),
         ) {
@@ -1257,11 +1268,19 @@ enum RustcClaim {
 /// [`Store::claim_build`] for Rust. The shared key's lock covers both keys,
 /// and an entry this invocation cannot use leaves the lock to it, so a width
 /// that misses still stores its own entry.
-fn claim_rustc_build(store: &Store, args: &RustcArgs, cache_key: &str) -> Result<RustcClaim> {
+fn claim_rustc_build(
+    store: &Store,
+    args: &RustcArgs,
+    cache_key: &str,
+    alternates: &[&str],
+) -> Result<RustcClaim> {
     let Some(lock) = store.try_lock(cache_key)? else {
         return Ok(RustcClaim::Contended);
     };
-    for entry_key in rustc_diagnostics::lookup_keys(args, cache_key) {
+    for entry_key in std::iter::once(cache_key)
+        .chain(alternates.iter().copied())
+        .flat_map(|key| rustc_diagnostics::local_lookup_keys(args, key))
+    {
         match store.get(&entry_key.key)? {
             Some(meta) if meta.files.is_empty() => {
                 tracing::warn!(
@@ -1287,9 +1306,10 @@ fn wait_for_rustc_peer(
     store: &Store,
     args: &RustcArgs,
     cache_key: &str,
+    alternates: &[&str],
 ) -> Option<(rustc_diagnostics::EntryKey, EntryMeta)> {
     let usable = || {
-        rustc_diagnostics::usable_entry(store, args, cache_key)
+        rustc_diagnostics::usable_entry(store, args, cache_key, alternates)
             .ok()
             .flatten()
     };
@@ -1312,14 +1332,15 @@ fn wait_then_claim_rustc(
     store: &Store,
     args: &RustcArgs,
     cache_key: &str,
+    alternates: &[&str],
 ) -> (
     Option<crate::store::KeyLock>,
     Option<(rustc_diagnostics::EntryKey, EntryMeta)>,
 ) {
-    if let Some(hit) = wait_for_rustc_peer(store, args, cache_key) {
+    if let Some(hit) = wait_for_rustc_peer(store, args, cache_key, alternates) {
         return (None, Some(hit));
     }
-    match claim_rustc_build(store, args, cache_key) {
+    match claim_rustc_build(store, args, cache_key, alternates) {
         Ok(RustcClaim::Acquired(lock)) => (Some(lock), None),
         Ok(RustcClaim::Committed(key, meta)) => (None, Some((key, *meta))),
         Ok(RustcClaim::Contended) | Err(_) => (None, None),
@@ -1731,6 +1752,7 @@ pub(crate) fn run_nvcc_for(
                     &result.stdout,
                     &result.stderr,
                     compile_time_ms,
+                    crate::store::PutSource::Owned,
                 );
                 // A stored entry grew the store: throttled size check and a detached
                 // background GC if over budget (kunobi-ninja/kache#497). A put refused
@@ -1739,7 +1761,7 @@ pub(crate) fn run_nvcc_for(
                 match put {
                     Ok(put) => {
                         store_put = put;
-                        flush_or_hand_off_durability(config, &store, &cache_key);
+                        flush_or_hand_off_durability(config, &store, &cache_key, &mut store_put);
                         maybe_enqueue_upload(config, &store, &cache_key, &crate_name, true);
                     }
                     Err(e) => {
@@ -2095,6 +2117,24 @@ pub(crate) fn run_cc_for(
     run_cc_inner(config, wrapper_args, start, invocation_start_ns, env)
 }
 
+#[cfg(unix)]
+pub(crate) fn run_mise_compiler_for(
+    config: &Config,
+    args: &[String],
+    env: &crate::invocation::InvocationEnv,
+) -> Result<i32> {
+    let start = wrapper_entry();
+    let parsed = crate::compiler::cc::CcArgs::parse_for(args, env)?;
+    cc_direct_passthrough_with_event(
+        config,
+        &parsed,
+        &cc_entry_crate_name(&parsed),
+        &cc_event_root(&parsed),
+        start,
+        "unsupported|mise selects the compiler at runtime",
+    )
+}
+
 /// A C compile that already ran because its key was deferred: the key is
 /// derived from what the compile read, and the outputs are in place.
 struct CcPrecompiled {
@@ -2176,8 +2216,10 @@ fn run_cc_inner(
     // Refuse-to-cache check: non-empty = this invocation isn't a
     // cacheable single-source `-c` compile (link mode, multi-arch,
     // PCH, modules, etc. — see CcArgs::refuse_reasons). Passthrough.
-    let trace_preflight = crate::phase_trace::phase("cc_preflight");
-    let refuse = compiler.refuse_reasons(&parsed);
+    let refuse = {
+        let _trace = crate::phase_trace::phase("cc_preflight");
+        compiler.refuse_reasons(&parsed)
+    };
     if !refuse.is_empty() {
         let reasons: Vec<&str> = refuse.iter().map(|r| r.description()).collect();
         tracing::debug!(
@@ -2231,7 +2273,6 @@ fn run_cc_inner(
             format!("source excluded: {}", source.display()),
         );
     }
-    drop(trace_preflight);
 
     let trace_store_open = crate::phase_trace::phase("store_open");
     let (store, fallback_stores) =
@@ -2659,6 +2700,8 @@ fn run_cc_with_store(
             crate_name
         );
     }
+    let inputs_changed =
+        cc_key_outlived_compile(inputs_changed, || compiler.toolchain_root_moved());
 
     // Only store on a clean compile that actually produced its
     // object file. A failed compile (exit != 0) or one whose output
@@ -2782,6 +2825,7 @@ fn run_cc_with_store(
                     &stdout,
                     &stderr,
                     compile_time_ms,
+                    crate::store::PutSource::Owned,
                 );
                 // A stored entry grew the store: throttled size check and a detached
                 // background GC if over budget (kunobi-ninja/kache#497). A put refused
@@ -2790,7 +2834,7 @@ fn run_cc_with_store(
                 match put {
                     Ok(result) => {
                         store_put = result;
-                        flush_or_hand_off_durability(config, store, &cache_key);
+                        flush_or_hand_off_durability(config, store, &cache_key, &mut store_put);
                         maybe_enqueue_upload(
                             config,
                             store,
@@ -2856,9 +2900,7 @@ fn run_cc_with_store(
     Ok(result.exit_code)
 }
 
-/// Whether a failed cc key must bypass the fallback wrapper: the key could not
-/// see a file the assembler reads, and a wrapper keyed on the same
-/// preprocessor output cannot see it either (kunobi-ninja/kache#1015).
+/// Whether an untracked compile input requires running the compiler directly.
 fn cc_key_error_skips_fallback(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::compiler::cc::CcHiddenInput>()
@@ -2948,6 +2990,7 @@ fn cc_passthrough_impl(
     // existing output path (#645).
     refuse_legacy_cc_blob_outputs(config, parsed)?;
     crate::opcounts::record_compiler_run();
+    let _trace = crate::phase_trace::phase("cc_passthrough_compiler");
     let status = crate::invocation::io::status(
         parsed
             .invocation_env
@@ -3019,9 +3062,9 @@ fn cc_preprocess_restore_target(
         return None;
     }
     let target = parsed.object_output_path()?;
-    let names_match = target
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy() == cached_name);
+    let names_match = target.file_name().is_some_and(|name| {
+        crate::compiler::cc::preprocess_store_name(&name.to_string_lossy()) == cached_name
+    });
     names_match.then_some(target)
 }
 
@@ -3665,9 +3708,15 @@ pub(crate) fn run_for(
     // remains the canonical parsed shape; the trait gives us a stable contract
     // when adding gcc/clang.
     let compiler = RustcCompiler::new_for(env).with_base_dirs(config.base_dirs.clone());
-    let args = compiler
+    let mut args = compiler
         .parse(wrapper_args)
         .context("parsing rustc arguments")?;
+    let consumer = if cfg!(unix) && config.build_script_hermetic {
+        crate::build_script::ConsumerOutDir::for_compile(config, env)
+    } else {
+        None
+    };
+
     // Resolve once before any cache/passthrough fast path. The same snapshot
     // drives the key and the final Cargo-facing dep-info, so a concurrent
     // config/glob change cannot make those two views disagree.
@@ -3716,22 +3765,59 @@ pub(crate) fn run_for(
         safe_extra_inputs_config = Some(safe);
     }
     let effective_config = safe_extra_inputs_config.as_ref().unwrap_or(config);
-    let exit = run_parsed_rustc(
-        effective_config,
-        &compiler,
-        &args,
-        start,
-        invocation_start_ns,
-        extra_inputs.as_ref(),
-        extra_inputs_hash_stats,
-        extra_inputs_too_new,
-        extra_inputs_key_ms,
-        extra_inputs_guard_inputs,
-        None,
-        None,
-    )?;
-
+    let hermetic = cfg!(unix) && config.build_script_hermetic;
+    args.hermetic_macro_free = hermetic && crate::build_script::macro_deps::proven(&args);
+    let macro_free = args.hermetic_macro_free;
+    let private_compile = consumer.is_some() && !macro_free;
+    if let Some(consumer) = &consumer {
+        if private_compile {
+            consumer.require_writable();
+            if consumer.sealed() {
+                use std::io::Write as _;
+                let package = env.var("CARGO_PKG_NAME")?;
+                let _ = writeln!(
+                    crate::invocation::io::stderr(),
+                    "kache: the existing OUT_DIR for {package} links to a sealed build-script run; run `cargo clean -p {package}` and rebuild with a writable OUT_DIR"
+                );
+                return Ok(1);
+            }
+        } else {
+            consumer.record_plain();
+        }
+    }
+    let exit = if private_compile {
+        // Rustc can run a macro that writes extra files beyond its artifacts.
+        let mut direct = effective_config.clone();
+        direct.fallback = None;
+        passthrough_with_event(
+            &direct,
+            &args,
+            crate_name,
+            &rustc_event_root(&args),
+            start,
+            "proc macro may write to OUT_DIR",
+            KeyEventRecord::default(),
+        )?
+    } else {
+        run_parsed_rustc(
+            effective_config,
+            &compiler,
+            &args,
+            start,
+            invocation_start_ns,
+            extra_inputs.as_ref(),
+            extra_inputs_hash_stats,
+            extra_inputs_too_new,
+            extra_inputs_key_ms,
+            extra_inputs_guard_inputs,
+            None,
+            None,
+        )?
+    };
     if exit == 0 {
+        if macro_free {
+            crate::build_script::macro_deps::record(&args);
+        }
         retire_prestaged_executables(effective_config, &compiler, &args);
         complete_current_extra_inputs_after_success(
             effective_config,
@@ -3931,8 +4017,8 @@ fn resolve_located_build_script_inputs(
         args.invocation_env(),
     ));
     let normalizer = std::cell::OnceCell::new();
-    let outside = |path: &Path| {
-        let normalizer = normalizer.get_or_init(|| {
+    let normalizer = || {
+        normalizer.get_or_init(|| {
             crate::path_normalizer::PathNormalizer::from_invocation(
                 workspace_root,
                 args.invocation_env(),
@@ -3940,8 +4026,17 @@ fn resolve_located_build_script_inputs(
             .with_target_dir(args.target_dir().as_deref())
             .with_profile_dir(args.profile_dir().as_deref())
             .with_base_dirs(&config.base_dirs)
-        });
-        crate::cache_key::source_path_identity(path, normalizer)
+        })
+    };
+    let outside = |path: &Path| crate::cache_key::source_path_identity(path, normalizer());
+    let scoped_value = |var: &str, value: &std::ffi::OsStr| {
+        crate::build_script_inputs::declared_path_value(
+            &config.path_only_env_vars,
+            args.crate_name.as_deref(),
+            var,
+            value,
+            normalizer,
+        )
     };
     crate::build_script_inputs::resolve(
         located,
@@ -3951,6 +4046,7 @@ fn resolve_located_build_script_inputs(
             cache_dir: &config.cache_dir,
             excluded: &excluded,
             outside: &outside,
+            scoped_value: &scoped_value,
             max_entries: crate::build_script_inputs::MAX_ENTRIES,
         },
     )
@@ -4162,11 +4258,10 @@ fn run_parsed_rustc(
     // User bypass rules (#222). Same fail-closed contract as `exclude`, and
     // gating the incremental fast path on it too: a bypassed unit must not
     // slip back into caching through the managed-incremental route.
-    let user_bypass = config.project_rules.user_bypass_reason_for(
-        crate_name,
-        &args.all_args,
-        args.invocation_env(),
-    );
+    let user_bypass = config
+        .project_rules
+        .user_bypass_reason_for(crate_name, &args.all_args, args.invocation_env())
+        .or_else(|| crate::sqlx_online::bypass_reason(&args.externs, args.invocation_env()));
     let skip_user_facing = skips_uncached_executable(args, config.cache_executables);
     // Read before the key takes the closure a stopped compile left.
     let reentered = reentered_after_deferred_compile(
@@ -4402,16 +4497,15 @@ fn run_parsed_rustc(
     // a unit left without state has no lane its key could open. When no lane
     // takes its miss, such a unit compiles before keying again after all
     // ([`compile_before_key_after_miss`]).
-    // A learning unit has no graph to reuse. Reserve a cold private compile
-    // before discovery, then qualify its seed from rustc's emitted closure.
-    let mut deferred_seed = if adaptive_policy_for_invocation
+    // Reserve learning state, but leave it untouched if discovery finds a key.
+    let deferred_seed = if adaptive_policy_for_invocation
         && precompiled.is_none()
         && stop_on_hit_allowed(args)
         && deferral_allowed(config, args, false, extra_inputs)
     {
         adaptive_unit
             .as_ref()
-            .and_then(AdaptiveUnit::try_deferred_seed)
+            .and_then(AdaptiveUnit::reserve_deferred_seed)
     } else {
         None
     };
@@ -4455,8 +4549,9 @@ fn run_parsed_rustc(
     ) {
         Ok(keyed) => keyed,
         Err(e) => {
-            if let Some(lease) = deferred_seed.take() {
-                let _ = lease.finish(CompileOutcome::Abnormal);
+            drop(deferred_seed);
+            if let Some(exit) = leftover_reader_exit(&e) {
+                return Ok(exit);
             }
             // `{:#}` walks the cause chain; see `uncacheable_reason`.
             if e.downcast_ref::<crate::cache_key::NativeRuntimeHashesWarming>()
@@ -4513,9 +4608,9 @@ fn run_parsed_rustc(
         event_root: &event_root,
     };
     if deferred {
-        if let Some(lease) = deferred_seed.take() {
-            // Private incremental output is never published. Peers cannot
-            // wait on this compile to record an artifact or closure.
+        if let Some(lease) = deferred_seed.and_then(|start| start()) {
+            // Private compilations can finish without publishing anything.
+            // Peers must not wait for an artifact or closure.
             drop(discovery_flight);
             return adaptive_compile_before_key(
                 &compile_first,
@@ -4541,9 +4636,7 @@ fn run_parsed_rustc(
             key_hash_stats,
         );
     }
-    if let Some(lease) = deferred_seed.take() {
-        let _ = lease.finish(CompileOutcome::Abnormal);
-    }
+    drop(deferred_seed);
     crate::out_dir_alias::register_after_key(key_outputs.bakes_out_dir);
     // A force-list request that could not obtain its immediate lease must not
     // retry through the post-key adaptive seed path in the same invocation.
@@ -4584,7 +4677,11 @@ fn run_parsed_rustc(
         && let Err(e) = store.remember_target_root_built_by(
             &target_dir,
             workspace_root,
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).as_deref(),
+            crate::cache_key::rustc_version_text_for(
+                args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+                args.invocation_env(),
+            )
+            .as_deref(),
         )
     {
         tracing::warn!(
@@ -4631,7 +4728,10 @@ fn run_parsed_rustc(
         // every hit would be a database write per compile for no new information.
         // A re-derivation is the opposite case: its closure is what the record
         // should have said, so writing it is what repairs a stale row.
-        for entry_key in rustc_diagnostics::lookup_keys(args, &cache_key) {
+        for entry_key in std::iter::once(cache_key.as_str())
+            .chain(key_outputs.alternate_keys())
+            .flat_map(|key| rustc_diagnostics::local_lookup_keys(args, key))
+        {
             let lookup_start = std::time::Instant::now();
             let lookup_result =
                 lookup_or_miss(crate_name, LOOKUP_BUSY_BUDGET, std::thread::sleep, || {
@@ -4804,6 +4904,7 @@ fn run_parsed_rustc(
                 );
                 guard_inputs.extend(recomputed.guard_inputs);
             }
+            Err(e) if let Some(exit) = leftover_reader_exit(&e) => return Ok(exit),
             // The pre-pass failed, which is the ordinary uncacheable case.
             Err(e) => {
                 return passthrough_with_event(
@@ -4846,17 +4947,23 @@ fn run_parsed_rustc(
     // claim the key and re-check under the build lock.
     // The flight and build lock are the shared key's: one compile serves every
     // terminal width when its output does not depend on the width.
+    let weight_key = scheduler::weight_key(crate_name, args);
     let (miss_guard, scheduled_hit) = if precompiled.is_none() {
         admit_scheduler_miss_with(
             config,
             &cache_key,
             FlightIdentity::rustc(crate_name, &args.crate_types, args.emits_link()),
-            crate_name,
+            &weight_key,
             args.invokes_linker(),
             || {
-                rustc_diagnostics::usable_entry(&store, args, &cache_key)
-                    .ok()
-                    .flatten()
+                rustc_diagnostics::usable_entry(
+                    &store,
+                    args,
+                    &cache_key,
+                    &key_outputs.alternate_keys(),
+                )
+                .ok()
+                .flatten()
             },
         )
     } else {
@@ -4865,7 +4972,7 @@ fn run_parsed_rustc(
     let (lock, committed) = if let Some(hit) = scheduled_hit {
         (None, Some(hit))
     } else {
-        match claim_rustc_build(&store, args, &cache_key) {
+        match claim_rustc_build(&store, args, &cache_key, &key_outputs.alternate_keys()) {
             Ok(RustcClaim::Acquired(lock)) => (Some(lock), None),
             Ok(RustcClaim::Committed(key, meta)) => (None, Some((key, *meta))),
             Err(e) => {
@@ -4879,7 +4986,7 @@ fn run_parsed_rustc(
             Ok(RustcClaim::Contended) => {
                 // Another process is building this key — wait for it
                 tracing::debug!("waiting for {} to be built by another process", crate_name);
-                wait_then_claim_rustc(&store, args, &cache_key)
+                wait_then_claim_rustc(&store, args, &cache_key, &key_outputs.alternate_keys())
             }
         }
     };
@@ -4929,6 +5036,9 @@ fn run_parsed_rustc(
     );
     let compile_start = std::time::Instant::now();
     let precompiled_time = precompiled.as_ref().map(|pre| pre.compile_time_ms);
+    // A managed incremental compile stored through this flow keeps the
+    // policy state its lane left; observing it as a plain build would reset it.
+    let precompiled_incremental = precompiled.as_ref().is_some_and(|pre| pre.incremental);
     let mut result = match precompiled.take() {
         // Compiled before keying (deferred discovery); its output was
         // already replayed.
@@ -4954,7 +5064,7 @@ fn run_parsed_rustc(
             }
         },
     };
-    miss_guard.record_compile_rss(crate_name);
+    miss_guard.record_compile_rss(&weight_key);
     let compile_time_ms =
         precompiled_time.unwrap_or_else(|| compile_start.elapsed().as_millis() as u64);
 
@@ -4969,7 +5079,7 @@ fn run_parsed_rustc(
     }
 
     // Don't cache failures
-    after_rustc_exit(result.exit_code, &result.stderr, &args.externs);
+    after_rustc_exit(result.exit_code, &result.stderr, config, args);
     if result.exit_code != 0 {
         let elapsed = start.elapsed().as_millis() as u64;
         log_event(
@@ -5114,7 +5224,13 @@ fn run_parsed_rustc(
     // its `-L` dirs that the key did not hash (a `#[link(kind = "static")]`
     // attribute, say). The compile already ran; we only decline to cache it.
     let native_archives = key_outputs.native_archives.take().unwrap_or_default();
-    let unaudited = match unaudited_native_bundle(args, &result.artifacts, &native_archives) {
+    let mut loose_coff = false;
+    let unaudited = match audit_native_bundle(
+        args,
+        &result.artifacts,
+        &native_archives,
+        key_outputs.loose_coff_key.as_ref().map(|_| &mut loose_coff),
+    ) {
         Ok(None) => None,
         Ok(Some(member)) => Some(format!(
             "its rlib bundles `{member}` from an archive the key does not hash"
@@ -5130,17 +5246,67 @@ fn run_parsed_rustc(
     // records: it is cached only with that very `.pdb`, named by file name.
     let unpaired = unpaired_executable_debug_info(args, &result.artifacts);
     // A proc macro can write the checkout path into generated code where the
-    // key cannot see it (kunobi-ninja/kache#1914).
+    // key cannot see it (kunobi-ninja/kache#1914). Such outputs are stored
+    // under a key bound to this checkout.
     let key_binds_manifest_dir =
         crate::embedded_checkout::key_binds_manifest_dir(key_outputs.env_deps.as_ref());
-    let names_checkout = || {
-        crate::embedded_checkout::embedded_checkout_reason(
-            args,
-            &result.artifacts,
-            key_binds_manifest_dir,
-        )
+    let mut bound_checkout = None;
+    let names_checkout = || match crate::embedded_checkout::embedded_checkout(
+        args,
+        &result.artifacts,
+        key_binds_manifest_dir,
+    ) {
+        Ok(checkout) => {
+            bound_checkout = checkout;
+            None
+        }
+        Err(reason) => Some(reason),
     };
-    if let Some(reason) = unaudited.or(degraded).or(unpaired).or_else(names_checkout) {
+    // Another crate's macro located an include through these values, and may
+    // have written one into the code it generates.
+    let mut names_unproven_path = false;
+    let checks_unproven_paths = || match crate::embedded_checkout::outputs_name_path(
+        &result.artifacts,
+        &key_outputs.unproven_paths,
+    ) {
+        Ok(named) => {
+            names_unproven_path = named;
+            None
+        }
+        Err(reason) => Some(reason),
+    };
+    // A proc macro may have copied a path that only Cargo's integration
+    // tests get, which rustc does not report.
+    let mut names_unreported_path = false;
+    let checks_unreported_paths = || match crate::embedded_checkout::outputs_name_full_path(
+        &result.artifacts,
+        &key_outputs.unreported_paths,
+    ) {
+        Ok(named) => {
+            names_unreported_path = named;
+            None
+        }
+        Err(reason) => Some(reason),
+    };
+    // A source literal may still contain a build path after remapping.
+    let names_build_dir = || {
+        precompiled_incremental
+            .then(|| {
+                crate::embedded_checkout::incremental_output_names_build_dir(
+                    args,
+                    &result.artifacts,
+                )
+            })
+            .flatten()
+    };
+    if let Some(reason) = unaudited
+        .or(degraded)
+        .or(unpaired)
+        .or_else(names_build_dir)
+        .or_else(names_checkout)
+        .or_else(checks_unproven_paths)
+        .or_else(checks_unreported_paths)
+    {
         tracing::warn!("not caching {crate_name}: {reason}");
         let elapsed = start.elapsed().as_millis() as u64;
         log_event(
@@ -5160,7 +5326,17 @@ fn run_parsed_rustc(
 
     // Rendered diagnostics from a terminal-width invocation go under that
     // width's key; everything else under the shared key.
-    let entry_key = rustc_diagnostics::store_key(args, &cache_key, &result.stdout, &result.stderr);
+    let storage_key = key_outputs
+        .literal_paths_key
+        .as_deref()
+        .filter(|_| names_unproven_path || names_unreported_path)
+        .or(key_outputs.loose_coff_key.as_deref().filter(|_| loose_coff))
+        .unwrap_or(&cache_key);
+    let entry_key = rustc_diagnostics::store_key(args, storage_key, &result.stdout, &result.stderr);
+    let entry_key = match &bound_checkout {
+        Some(checkout) => entry_key.bound_to_checkout(checkout),
+        None => entry_key,
+    };
     key_record.note_entry_key(&entry_key);
 
     // Put-side admission control: the compile already ran and its outputs are
@@ -5190,11 +5366,15 @@ fn run_parsed_rustc(
         return Ok(result.exit_code);
     }
 
-    if let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref()) {
+    if !precompiled_incremental
+        && let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref())
+    {
         let _ = unit.observe_build(&cache_key, fields);
     }
 
     // 5. Store the output files
+    let prepare_start = std::time::Instant::now();
+    let trace_prepare = crate::phase_trace::phase("store_prepare");
     let target = args.target.as_deref().unwrap_or("host");
     let profile = match args.get_codegen_opt("opt-level") {
         Some("0") | None => "dev",
@@ -5236,6 +5416,8 @@ fn run_parsed_rustc(
     // the binary, where lldb prefers them over the stale debug map. The
     // staging TempDir must outlive `store.put*` below, which hashes the
     // staged files — same lifetime pattern as `prepare_cc_store_files`.
+    let debug_bundle_start = std::time::Instant::now();
+    let trace_debug_bundle = crate::phase_trace::phase("debug_bundle");
     let mut _debug_bundle_staging: Option<tempfile::TempDir> = None;
     if wants_debug_bundle(args)
         && let Some((exec_path, _)) = find_executable_output(compiler, args, &result.artifacts)
@@ -5273,6 +5455,8 @@ fn run_parsed_rustc(
             }
         }
     }
+    drop(trace_debug_bundle);
+    let debug_bundle = debug_bundle_start.elapsed();
 
     let prepared_store = match prepare_rustc_store_files_for(
         &result.artifacts,
@@ -5280,6 +5464,7 @@ fn run_parsed_rustc(
         depinfo_working_dir,
         depinfo_workspace_dir,
         &depinfo_configured_roots,
+        args.invocation_env(),
         args.invocation_env().temp_dir(),
         crate::build_script::is_launcher_compilation(args),
     ) {
@@ -5315,6 +5500,11 @@ fn run_parsed_rustc(
         complete_extra_inputs_dep_info(args, snapshot)
             .context("completing extra_inputs dep-info before cache publication")?;
     }
+    drop(trace_prepare);
+    let store_prepare_ms = prepare_start
+        .elapsed()
+        .saturating_sub(debug_bundle)
+        .as_millis() as u64;
 
     // A failed claim or peer wait must keep the normal remapped compile,
     // but publication requires ownership of the key's build lock.
@@ -5358,6 +5548,7 @@ fn run_parsed_rustc(
         &result.stderr,
         compile_time_ms,
         rustc_identity,
+        crate::store::PutSource::HeldWhileWaiting,
     );
     // A stored entry grew the store: throttled size check and a detached
     // background GC if over budget (kunobi-ninja/kache#497). A put refused for
@@ -5366,8 +5557,10 @@ fn run_parsed_rustc(
     match put {
         Ok(result) => {
             store_put = result;
-            if let Some(unit) = args.get_codegen_opt("metadata")
-                && let Err(e) = store.record_entry_unit(&entry_key.key, unit)
+            let unit = args.get_codegen_opt("metadata").unwrap_or_default();
+            let package = registry_package(args.invocation_env());
+            if let Err(e) = store_put
+                .time_index(|| store.record_entry_unit(&entry_key.key, unit, package.as_deref()))
             {
                 tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
             }
@@ -5382,7 +5575,7 @@ fn run_parsed_rustc(
                 );
                 remember_prestaged_executables(config, compiler, args, &output_dir, shared, &meta);
             }
-            flush_or_hand_off_durability(config, &store, &entry_key.key);
+            flush_or_hand_off_durability(config, &store, &entry_key.key, &mut store_put);
         }
         // Name the crate, as the cc path already does: a failed store leaves that
         // unit re-compiling on every build while the aggregate hit rate barely
@@ -5402,12 +5595,22 @@ fn run_parsed_rustc(
     let store_ms = store_start.elapsed().as_millis() as u64;
 
     // 6. Queue remote publication through the shared durable upload path.
-    maybe_enqueue_upload(config, &store, &entry_key.key, crate_name, true);
+    let post_store_start = std::time::Instant::now();
+    let trace_post_store = crate::phase_trace::phase("post_store");
+    maybe_enqueue_upload(
+        config,
+        &store,
+        &entry_key.key,
+        crate_name,
+        bound_checkout.is_none(),
+    );
 
     record_input_prediction(config, Some(&store), args, record_closure, &key_outputs);
 
     // 7. Remove Cargo's own incremental directory; see `clean_incremental_dir`.
     clean_incremental_dir(config, args);
+    drop(trace_post_store);
+    let post_store_ms = post_store_start.elapsed().as_millis() as u64;
 
     let elapsed = start.elapsed().as_millis() as u64;
     let size = result.artifacts.total_size();
@@ -5422,6 +5625,9 @@ fn run_parsed_rustc(
             .lookup_ms(lookup_ms)
             .store_ms(store_ms)
             .store_put(store_put)
+            .store_prepare_ms(store_prepare_ms)
+            .debug_bundle_ms(debug_bundle.as_millis() as u64)
+            .post_store_ms(post_store_ms)
             .store_error(store_error)
             .key_record(key_record),
     );
@@ -5752,17 +5958,20 @@ fn prepare_rustc_store_files(
         working_dir,
         workspace_dir,
         configured_roots,
+        &crate::invocation::InvocationEnv::capture(),
         crate::invocation::InvocationEnv::capture().temp_dir(),
         false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_rustc_store_files_for(
     artifacts: &ArtifactSet,
     target_dir: Option<&Path>,
     working_dir: &Path,
     workspace_dir: Option<&Path>,
     configured_roots: &[(PathBuf, String, u8)],
+    env: &crate::invocation::InvocationEnv,
     temp_dir: &Path,
     protect_build_script: bool,
 ) -> Result<PreparedRustcStoreFiles> {
@@ -5796,6 +6005,7 @@ fn prepare_rustc_store_files_for(
             .with_context(|| {
                 format!("rustc store: reading dep-info {}", artifact.path.display())
             })?;
+        let content = crate::env_values::withhold_from_dep_info(&content, env)?;
         let normalized = link::rewrite_rustc_depinfo_content_with_configured_roots(
             &content,
             anchor,
@@ -5970,6 +6180,19 @@ fn take_prestaged(
 /// primary too, but its root is its source in Cargo's registry or Git
 /// checkouts; recording that as the target's workspace would hide the real
 /// one from orphan checks and Git discovery.
+/// `<name>@<version>` of the registry package Cargo is compiling, for
+/// lockfile-aware eviction; `None` for a path or git package, or outside
+/// Cargo.
+fn registry_package(env: &crate::invocation::InvocationEnv) -> Option<String> {
+    let manifest_dir = env.var_os("CARGO_MANIFEST_DIR")?;
+    if !crate::cache_key::is_registry_package(Path::new(&manifest_dir)) {
+        return None;
+    }
+    let name = env.var("CARGO_PKG_NAME").ok()?;
+    let version = env.var("CARGO_PKG_VERSION").ok()?;
+    Some(format!("{name}@{version}"))
+}
+
 fn owns_its_target(workspace_root: &Path, cargo_home: Option<&Path>) -> bool {
     !crate::cache_key::is_registry_package(workspace_root)
         && !cargo_home
@@ -6151,6 +6374,12 @@ enum RestoredBytes {
     Rewritten,
 }
 
+enum RustDepInfo<'a> {
+    Unvalidated(Option<&'a crate::extra_inputs::ExtraInputsSnapshot>),
+    // None means validation left the bytes identical to the blob.
+    Validated(Option<Vec<u8>>),
+}
+
 /// Materialize one cached blob at its invocation-specific output path.
 ///
 /// The caller owns target-path resolution because that is compiler-specific
@@ -6186,7 +6415,7 @@ fn materialize_cached_artifact(
     depinfo_configured_roots: &[(PathBuf, String, u8)],
     platform: &dyn crate::compiler::Platform,
     context: &str,
-    extra_inputs: Option<&crate::extra_inputs::ExtraInputsSnapshot>,
+    dep_info: RustDepInfo<'_>,
 ) -> Result<RestoredBytes> {
     let store_path = store.blob_path(&cached_file.hash);
     if !store_path.exists() {
@@ -6203,48 +6432,50 @@ fn materialize_cached_artifact(
     }
 
     let plan = plan_post_restore(kind);
-    let transforms: Vec<_> = plan
-        .iter()
-        .copied()
-        .filter(|action| action.is_content_transform())
-        .collect();
-
-    let complete_extra_inputs = extra_inputs.filter(|_| kind == ArtifactKind::DepInfo);
-    let transformed = if transforms.is_empty() && complete_extra_inputs.is_none() {
-        None
-    } else {
-        let original = std::fs::read(&store_path)
-            .with_context(|| format!("{context}: reading blob {}", store_path.display()))?;
-        let mut content = original.clone();
-        for action in &transforms {
-            content = action.transform(content, depinfo_anchor);
-        }
-        if kind == ArtifactKind::DepInfo {
-            content = match String::from_utf8(content) {
-                Ok(text) => crate::link::rewrite_rustc_depinfo_content_with_configured_roots(
-                    &text,
-                    depinfo_anchor,
-                    depinfo_working_dir,
-                    depinfo_workspace_dir,
-                    depinfo_configured_roots,
-                    link::DepInfoMode::Expand,
-                )
-                .into_bytes(),
-                Err(error) => error.into_bytes(),
-            };
-        }
-        if let Some(snapshot) = complete_extra_inputs {
-            let text = String::from_utf8(content)
-                .with_context(|| format!("{context}: dep-info is not valid UTF-8"))?;
-            content = snapshot
-                .merge_dep_info_content_for(&text, depinfo_working_dir)
-                .with_context(|| format!("{context}: completing extra_inputs dep-info"))?
-                .into_bytes();
-        }
-        if content == original {
-            None
-        } else {
-            Some(content)
+    let transformed = match dep_info {
+        RustDepInfo::Validated(content) => content,
+        RustDepInfo::Unvalidated(extra_inputs) => {
+            let transforms: Vec<_> = plan
+                .iter()
+                .copied()
+                .filter(|action| action.is_content_transform())
+                .collect();
+            if transforms.is_empty() {
+                None
+            } else {
+                let original = std::fs::read(&store_path)
+                    .with_context(|| format!("{context}: reading blob {}", store_path.display()))?;
+                let mut content = original.clone();
+                for action in &transforms {
+                    content = action.transform(content, depinfo_anchor);
+                }
+                if kind == ArtifactKind::DepInfo {
+                    content = match String::from_utf8(content) {
+                        Ok(text) => {
+                            anyhow::ensure!(
+                                !crate::env_values::lacks_values(&text),
+                                "{context}: dep-info lacks environment values"
+                            );
+                            expand_rust_dep_info(
+                                &text,
+                                depinfo_anchor,
+                                depinfo_working_dir,
+                                depinfo_workspace_dir,
+                                depinfo_configured_roots,
+                                extra_inputs,
+                            )?
+                            .into_bytes()
+                        }
+                        Err(error) if extra_inputs.is_some() => {
+                            return Err(error).with_context(|| {
+                                format!("{context}: dep-info is not valid UTF-8")
+                            });
+                        }
+                        Err(error) => error.into_bytes(),
+                    };
+                }
+                (content != original).then_some(content)
+            }
         }
     };
 
@@ -6430,19 +6661,30 @@ fn missing_requested_emit(args: &RustcArgs, artifacts: &ArtifactSet) -> Option<S
 }
 
 /// The first member of this compile's rlib that rustc bundled from an archive
-/// in the unit's scanned `-L` dirs the key did not hash, if any.
+/// in the unit's native `-L` dirs the key did not hash, if any.
 ///
 /// A `#[link(kind = "static")]` attribute bundles an archive that no `-l` on
 /// argv names, so the key holds the attribute text but not the archive bytes.
 /// Storing that rlib would restore it after the archive is rebuilt in place.
-/// Only rlibs with a scanned native dir are audited, the units whose key
-/// carries the `native_bundle_audit` marker; a system library dir outside the
-/// build tree is never read. A file in those dirs that is no `ar` archive (a
-/// linker script) cannot be bundled, so it is no candidate.
+/// Only rlibs with a native dir outside Cargo's packages are audited, the units
+/// whose key carries the `native_bundle_audit` marker. The dirs are read only
+/// when the rlib holds a member that neither rustc nor a keyed archive accounts
+/// for. A file there that is no `ar` archive (a linker script) cannot be
+/// bundled, so it is no candidate.
+#[cfg(test)]
 fn unaudited_native_bundle(
     args: &RustcArgs,
     artifacts: &ArtifactSet,
     native: &crate::cache_key::KeyedNativeArchives,
+) -> Result<Option<String>> {
+    audit_native_bundle(args, artifacts, native, None)
+}
+
+fn audit_native_bundle(
+    args: &RustcArgs,
+    artifacts: &ArtifactSet,
+    native: &crate::cache_key::KeyedNativeArchives,
+    loose_coff: Option<&mut bool>,
 ) -> Result<Option<String>> {
     if !crate::cache_key::needs_native_bundle_audit(args, &native.dirs) {
         return Ok(None);
@@ -6454,22 +6696,69 @@ fn unaudited_native_bundle(
     else {
         return Ok(None);
     };
-    let members = without_import_members(&crate::native_archive::members(&rlib.path)?);
+    let rlib_members = crate::native_archive::members(&rlib.path)?;
+    let members = without_import_members(&rlib_members);
     let keyed = bundle_credits(&native.bundled)?;
-    if unkeyed_rlib_members(&members, &keyed).is_empty() {
+    let stem = args.output_stem();
+    let stem = stem.as_deref();
+    if let Some(proof) = loose_coff {
+        *proof = !rlib_members
+            .iter()
+            .any(|member| crate::cache_key::is_native_archive_path(Path::new(&member.name)))
+            && if keyed.is_empty() {
+                // Inspect the original names. Filtering import objects can
+                // hide other members with the same name.
+                rlib_members
+                    .iter()
+                    .all(|member| is_rustc_rlib_member(&member.name, stem))
+            } else {
+                certifies_loose_coff(&members, &keyed)
+            };
+    }
+    if unkeyed_rlib_members(&members, &keyed, stem).is_empty() {
         return Ok(None);
     }
     let mut candidates = Vec::new();
     for dir in &native.dirs {
-        for archive in crate::cache_key::native_dir_archives(dir)? {
-            if !native.archives.contains(&archive)
-                && crate::native_archive::has_archive_magic(&archive)?
-            {
+        for archive in crate::cache_key::native_dir_ar_files(dir)? {
+            if !native.archives.contains(&archive) {
                 candidates.extend(archive_names(&archive)?);
             }
         }
     }
-    Ok(unaudited_bundled_member(&members, &keyed, &candidates))
+    Ok(unaudited_bundled_member(
+        &members,
+        &keyed,
+        &candidates,
+        stem,
+    ))
+}
+
+/// Rustc also packs cfg-dependent source-level #[link] libraries, which need
+/// not appear as packed in argv. A packed library is a member named after
+/// the archive itself. Certify only outputs carrying the declared inputs as
+/// individual members, with no embedded archive. Others retain the raw key.
+fn certifies_loose_coff(members: &[String], credits: &[String]) -> bool {
+    let mut available = std::collections::HashMap::<&str, usize>::new();
+    for name in members {
+        *available.entry(name).or_default() += 1;
+    }
+    let mut objects = credits
+        .iter()
+        .filter(|name| {
+            !matches!(name.as_str(), "/" | "//" | "/SYM64/") && !name.starts_with("__.SYMDEF")
+        })
+        .peekable();
+    objects.peek().is_some()
+        && objects.all(|name| {
+            available.get_mut(name.as_str()).is_some_and(|count| {
+                if *count == 0 {
+                    return false;
+                }
+                *count -= 1;
+                true
+            })
+        })
 }
 
 /// The names of the rlib members an archive the key hashed accounts for:
@@ -6529,18 +6818,30 @@ fn archive_names(archive: &Path) -> Result<Vec<String>> {
 
 /// Members rustc writes into every rlib: the symbol and name tables, the
 /// crate metadata and the codegen units, with their split DWARF objects.
-fn is_rustc_rlib_member(name: &str) -> bool {
+///
+/// rustc names the unit's own codegen units `<stem>.<unit>.rcgu.o`, with the
+/// unit's output `stem`. Another stem marks objects of a bundled Rust
+/// staticlib. Without a crate name on argv there is no stem to compare.
+fn is_rustc_rlib_member(name: &str, stem: Option<&str>) -> bool {
+    if name.ends_with(".rcgu.o") || name.ends_with(".rcgu.dwo") {
+        return stem.is_none_or(|stem| {
+            name.strip_prefix(stem)
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+    }
     matches!(name, "/" | "//" | "/SYM64/")
         || name.starts_with("__.SYMDEF")
         || name.starts_with("lib.rmeta")
-        || name.ends_with(".rcgu.o")
-        || name.ends_with(".rcgu.dwo")
 }
 
 /// The rlib members that are neither rustc's own nor accounted for by a
 /// `keyed` name. Each keyed name covers one member, so a name bundled twice
 /// needs two keyed sources.
-fn unkeyed_rlib_members<'a>(rlib_members: &'a [String], keyed: &[String]) -> Vec<&'a str> {
+fn unkeyed_rlib_members<'a>(
+    rlib_members: &'a [String],
+    keyed: &[String],
+    stem: Option<&str>,
+) -> Vec<&'a str> {
     let mut remaining: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for name in keyed {
         *remaining.entry(name).or_default() += 1;
@@ -6548,7 +6849,7 @@ fn unkeyed_rlib_members<'a>(rlib_members: &'a [String], keyed: &[String]) -> Vec
     rlib_members
         .iter()
         .map(String::as_str)
-        .filter(|member| !is_rustc_rlib_member(member))
+        .filter(|member| !is_rustc_rlib_member(member, stem))
         .filter(|member| match remaining.get_mut(member) {
             Some(count) if *count > 0 => {
                 *count -= 1;
@@ -6567,8 +6868,9 @@ fn unaudited_bundled_member(
     rlib_members: &[String],
     keyed: &[String],
     candidates: &[String],
+    stem: Option<&str>,
 ) -> Option<String> {
-    unkeyed_rlib_members(rlib_members, keyed)
+    unkeyed_rlib_members(rlib_members, keyed, stem)
         .into_iter()
         .find(|member| candidates.iter().any(|candidate| candidate == member))
         .map(str::to_string)
@@ -6625,6 +6927,9 @@ struct Precompiled {
     /// What the deferred key recorded for the event. The keyed flow the
     /// compile re-enters continues this record.
     key_record: KeyEventRecord,
+    /// The compile ran in a managed incremental lane.
+    /// Storing it must leave that unit's policy state as the lane left it.
+    incremental: bool,
 }
 
 /// What a compile that starts before its key needs from the invocation.
@@ -6682,9 +6987,18 @@ fn emitted_compile_key(
     )
 }
 
+fn can_publish_seed(portable: bool, skip_remap: bool, emit: &[String]) -> bool {
+    !portable
+        && !skip_remap
+        && emit.iter().any(|kind| kind == "metadata")
+        && emit
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "metadata" | "dep-info"))
+}
+
 /// Discover the exact key during a cold incremental compile. A local hit
-/// stops rustc before Cargo sees outputs; a qualifying miss activates only
-/// private state and never enters the artifact-store path.
+/// stops rustc before Cargo sees outputs. A miss
+/// can publish the metadata of a target-local check.
 #[allow(clippy::too_many_arguments)]
 fn adaptive_compile_before_key(
     ctx: &CompileFirst<'_>,
@@ -6696,10 +7010,11 @@ fn adaptive_compile_before_key(
     mut key_hash_stats: FileHashStats,
 ) -> Result<i32> {
     crate::out_dir_alias::register_before_compile();
+    let weight_key = scheduler::weight_key(ctx.crate_name, ctx.args);
     let permit = scheduler::begin_keyless_compile(
         &ctx.config.cache_dir,
         ctx.config.scheduler,
-        ctx.crate_name,
+        &weight_key,
         ctx.args.invokes_linker(),
         ctx.config.test_lease.as_deref(),
     );
@@ -6718,6 +7033,8 @@ fn adaptive_compile_before_key(
         };
     let mut hit_closure = None;
     let mut observed = None;
+    // The exit of a compile its key says must not read what it reads.
+    let mut stopped = None;
     let mut lookup_ms = 0_u64;
     let compile_start = std::time::Instant::now();
     let mut on_dep_info = || {
@@ -6733,13 +7050,21 @@ fn adaptive_compile_before_key(
             bootstrap_observed.set(true);
             return false;
         }
-        let Ok(keyed) =
-            emitted_compile_key(ctx, dep_info.clone(), tree_guard.clone(), &mut key_record)
-        else {
-            return true;
-        };
+        let keyed =
+            match emitted_compile_key(ctx, dep_info.clone(), tree_guard.clone(), &mut key_record) {
+                Ok(keyed) => keyed,
+                Err(error) => {
+                    stopped = leftover_reader_exit(&error);
+                    return stopped.is_none();
+                }
+            };
         let lookup_start = std::time::Instant::now();
-        let stored = rustc_diagnostics::usable_entry(ctx.store, ctx.args, &keyed.cache_key);
+        let stored = rustc_diagnostics::usable_entry(
+            ctx.store,
+            ctx.args,
+            &keyed.cache_key,
+            &keyed.outputs.alternate_keys(),
+        );
         lookup_ms = lookup_ms.saturating_add(lookup_start.elapsed().as_millis() as u64);
         (key_ms, key_hash_stats, _) = combine_key_measurements(
             key_ms,
@@ -6802,6 +7127,11 @@ fn adaptive_compile_before_key(
             )));
         }
     }
+    if let Some(exit) = stopped {
+        drop(permit);
+        let _ = lease.finish(CompileOutcome::Abnormal);
+        return Ok(exit);
+    }
     if hit_closure.is_none()
         && let Some((cache_key, fields)) = &observed
     {
@@ -6810,7 +7140,7 @@ fn adaptive_compile_before_key(
         let _ = lease.qualify_deferred_seed(cache_key, fields);
     }
     if hit_closure.is_none() && executed.is_ok() {
-        permit.record_compile_rss(ctx.crate_name);
+        permit.record_compile_rss(&weight_key);
     }
     drop(permit);
     if let Some((dep_info, tree)) = hit_closure {
@@ -6855,10 +7185,33 @@ fn adaptive_compile_before_key(
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
-    after_rustc_exit(result.exit_code, &result.stderr, &ctx.args.externs);
-    let outcome = compile_outcome(result.exit_code, result.signaled, &result.stderr);
+    after_rustc_exit(result.exit_code, &result.stderr, ctx.config, ctx.args);
+    let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
+    // A portable lease uses different path remapping from the cache lane.
+    // Only a target-local check has the same remaps and no linked artifacts.
+    let publish = can_publish_seed(
+        lease.worktree_portable(),
+        ctx.args.skip_path_remap(),
+        &ctx.args.emit,
+    );
     let _ = lease.finish(outcome);
+    if publish && outcome == CompileOutcome::Success {
+        tracing::debug!(
+            "{}: storing what its deferred adaptive seed produced",
+            ctx.crate_name
+        );
+        return store_compiled_before_key(
+            ctx,
+            result,
+            compile_time_ms,
+            tree_guard,
+            guard_inputs,
+            key_record,
+            (key_ms, key_hash_stats),
+            true,
+        );
+    }
     let cache_key = observed.as_ref().map_or("", |(key, _)| key.as_str());
     log_event(
         ctx.config,
@@ -6916,10 +7269,11 @@ fn compile_before_key(
     crate::out_dir_alias::register_before_compile();
     // No key yet, but the compile still takes a slot in the scheduler's
     // pool, as every other compile does.
+    let weight_key = scheduler::weight_key(crate_name, args);
     let miss_guard = scheduler::begin_keyless_compile(
         &config.cache_dir,
         config.scheduler,
-        crate_name,
+        &weight_key,
         args.invokes_linker(),
         config.test_lease.as_deref(),
     );
@@ -6929,17 +7283,27 @@ fn compile_before_key(
     // is the closure the pre-pass would have found, at the same point
     // in time, without a second rustc.
     let mut hit_closure = None;
+    let mut stopped = None;
     let executed = if stop_on_hit {
         let tree = tree_guard.clone();
         let mut on_dep_info = || {
             let Some(dep_info) = emitted_dep_info(args) else {
                 return true;
             };
-            let keyed = stop_on_hit_key(ctx, dep_info.clone(), tree.clone());
-            let stored = keyed.ok().is_some_and(|keyed| {
-                rustc_diagnostics::usable_entry(ctx.store, args, &keyed.cache_key)
-                    .is_ok_and(|entry| entry.is_some())
-            });
+            let keyed = match stop_on_hit_key(ctx, dep_info.clone(), tree.clone()) {
+                Ok(keyed) => keyed,
+                Err(error) => {
+                    stopped = leftover_reader_exit(&error);
+                    return stopped.is_none();
+                }
+            };
+            let stored = rustc_diagnostics::usable_entry(
+                ctx.store,
+                args,
+                &keyed.cache_key,
+                &keyed.outputs.alternate_keys(),
+            )
+            .is_ok_and(|entry| entry.is_some());
             if stored {
                 hit_closure = Some((dep_info, tree.clone()));
             }
@@ -6950,9 +7314,12 @@ fn compile_before_key(
         compiler.execute_streaming(args)
     };
     if hit_closure.is_none() {
-        miss_guard.record_compile_rss(crate_name);
+        miss_guard.record_compile_rss(&weight_key);
     }
     drop(miss_guard);
+    if let Some(exit) = stopped {
+        return Ok(exit);
+    }
     if let Some((dep_info, tree)) = hit_closure {
         return resume_after_compile(executed, |_| {
             // A stop before metadata can key again from this closure and
@@ -6998,7 +7365,7 @@ fn compile_before_key(
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
-    after_rustc_exit(result.exit_code, &result.stderr, &args.externs);
+    after_rustc_exit(result.exit_code, &result.stderr, config, args);
     if result.exit_code != 0 {
         let elapsed = start.elapsed().as_millis() as u64;
         log_event(
@@ -7011,6 +7378,46 @@ fn compile_before_key(
         print_progress(crate_name, EventResult::Error, elapsed, 0);
         return Ok(result.exit_code);
     }
+    store_compiled_before_key(
+        ctx,
+        result,
+        compile_time_ms,
+        tree_guard,
+        guard_inputs,
+        key_record,
+        (key_ms, key_hash_stats),
+        false,
+    )
+}
+
+/// Key a successful compile that ran before its key from the dep-info it
+/// emitted, and store it through the keyed flow ([`run_parsed_rustc`] with
+/// the result as [`Precompiled`]). `incremental`: the compile ran in a
+/// managed incremental lane, whose policy state the store must not touch.
+#[allow(clippy::too_many_arguments)]
+fn store_compiled_before_key(
+    ctx: &CompileFirst<'_>,
+    result: crate::compile::CompileResult,
+    compile_time_ms: u64,
+    tree_guard: Option<crate::cache_key::TreeGuard>,
+    guard_inputs: crate::cache_key::GuardedInputs,
+    key_record: KeyEventRecord,
+    (key_ms, key_hash_stats): (u64, FileHashStats),
+    incremental: bool,
+) -> Result<i32> {
+    let CompileFirst {
+        config,
+        compiler,
+        args,
+        start,
+        invocation_start_ns,
+        extra_inputs,
+        extra_inputs_hash_stats,
+        extra_inputs_too_new,
+        extra_inputs_key_ms,
+        crate_name,
+        ..
+    } = *ctx;
     let emitted = args
         .dep_info_path()
         .zip(args.source_file.as_deref())
@@ -7062,6 +7469,7 @@ fn compile_before_key(
             dep_info: Some(dep_info),
             tree_guard,
             key_record,
+            incremental,
         }),
     );
     PRECOMPILED_EXIT.with(|cell| cell.set(None));
@@ -7121,6 +7529,7 @@ fn deferral_allowed(
         && config.readonly_store.is_none()
         && !keys_first
         && extra_inputs.is_none()
+        && !crate::build_script::leftovers::has_relocated_out_dir(args.invocation_env())
 }
 
 /// Where the key may fetch a portable prediction row this machine lacks: the
@@ -7303,6 +7712,7 @@ fn sources_written_since(
                 mtime_ns: invocation_start_ns,
                 ctime_ns: invocation_start_ns,
                 inode: 0,
+                refs_id: None,
             }),
     );
     written
@@ -7411,9 +7821,8 @@ fn discovery_flight_dir(config: &Config, discovery: &KeyDiscovery) -> Option<Pat
 /// GitLab CI caches only paths inside the project, so a job keeps Kache's
 /// cache and Cargo's home there, and Cargo records in its home when builds
 /// use downloaded crates. The rest of Cargo's home still counts: with the
-/// home in the project's `.cargo`, its `config.toml` is the project's. Under
-/// a trust domain the probe directory, which holds the tree memos, stays in
-/// the base cache directory, outside the domain's own cache.
+/// home in the project's `.cargo`, its `config.toml` is the project's. Probe
+/// memos follow the configured writable store and its trust domain.
 fn written_while_building(
     config: &Config,
     store: Option<&Store>,
@@ -7421,6 +7830,13 @@ fn written_while_building(
 ) -> Vec<PathBuf> {
     let probe_dir =
         crate::config::probe_memo_dir_for(env).unwrap_or_else(|_| config.cache_dir.join("probes"));
+    // Older clients can still write under the unscoped probe root while
+    // sharing this workspace. Neither layout belongs in a source stamp.
+    let old_probe_root = env
+        .var_os("KACHE_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::default_cache_dir_for(env));
+    let old_probe_dir = env.resolve(&old_probe_root.join("probes"));
     let mut written = crate::build_script_inputs::excluded_roots(
         None,
         [
@@ -7429,6 +7845,7 @@ fn written_while_building(
             probe_dir.as_path(),
         ]
         .into_iter()
+        .chain(old_probe_dir.as_deref())
         .chain(store.map(Store::cache_dir)),
     );
     if let Some(home) = crate::build_script_inputs::cargo_home(&|name| env.var_os(name)) {
@@ -7590,6 +8007,13 @@ fn compute_rustc_cache_key(
         file_hasher.too_new(),
         extra_inputs_too_new,
     );
+    // The key's inputs are what this compile reads. One of them may be a
+    // build-script leftover only its script can write for this directory.
+    crate::build_script::leftovers::observe_key_inputs(
+        &config.cache_dir,
+        args.invocation_env(),
+        &outputs,
+    )?;
     Ok(ComputedKey {
         cache_key,
         deferred: false,
@@ -7713,7 +8137,10 @@ fn try_rustc_remote_hit(
     key: &crate::cache_key::KeyOutputs,
     key_record: &KeyEventRecord,
 ) -> Option<Result<()>> {
-    for entry_key in rustc_diagnostics::lookup_keys(hit.args, cache_key) {
+    for entry_key in std::iter::once(cache_key)
+        .chain(key.alternate_keys())
+        .flat_map(|candidate| rustc_diagnostics::lookup_keys(hit.args, candidate))
+    {
         let Some((meta, result)) = acquire_entry(
             hit.config,
             store,
@@ -8094,7 +8521,7 @@ fn restore_from_cache_with_memo_store(
     if let Some(expected) = &expected_dep_info_name
         && !meta.files.iter().any(|file| {
             matches!(
-                crate::compiler::classify_by_filename(&file.name),
+                compiler.classify_output(args, &file.name),
                 crate::compiler::ArtifactKind::DepInfo
             ) && Path::new(&file.name).file_name() == Some(expected.as_os_str())
         })
@@ -8157,9 +8584,10 @@ fn restore_from_cache_with_memo_store(
     // Validate every referenced path BEFORE materializing anything; a
     // miss evicts the entry so the recompile stores a portable one —
     // self-healing, mirroring the emit-coverage gate above.
-    for cached_file in &meta.files {
+    let mut validated_dep_info = Vec::new();
+    for (index, cached_file) in meta.files.iter().enumerate() {
         if !matches!(
-            crate::compiler::classify_by_filename(&cached_file.name),
+            compiler.classify_output(args, &cached_file.name),
             crate::compiler::ArtifactKind::DepInfo
         ) {
             continue;
@@ -8183,29 +8611,30 @@ fn restore_from_cache_with_memo_store(
                 });
             }
         };
-        let expanded = crate::link::rewrite_rustc_depinfo_content_with_configured_roots(
-            &raw,
+        // Older blobs can also carry the generic target sentinel in
+        // dependency paths. Match the materializer's expansion order.
+        let legacy_expanded =
+            link::rewrite_depinfo_content(&raw, &depinfo_anchor, link::DepInfoMode::Expand);
+        let expanded = match expand_rust_dep_info(
+            &legacy_expanded,
             &depinfo_anchor,
             &depinfo_working_dir,
             depinfo_workspace_dir,
             &depinfo_configured_roots,
-            link::DepInfoMode::Expand,
-        );
-        let expanded = if let Some(snapshot) = extra_inputs {
-            match snapshot.merge_dep_info_content_for(&expanded, &depinfo_working_dir) {
-                Ok(completed) => completed,
-                Err(error) => {
-                    let _ = store.remove_entry(&meta.cache_key);
-                    return Err(error).with_context(|| {
-                        format!(
-                            "cached dep-info for {} cannot be completed safely; evicting the entry",
-                            meta.crate_name
-                        )
-                    });
-                }
+            extra_inputs,
+        )
+        .and_then(|content| crate::env_values::restore_in_dep_info(&content, args.invocation_env()))
+        {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                let _ = store.remove_entry(&meta.cache_key);
+                return Err(error).with_context(|| {
+                    format!(
+                        "cached dep-info for {} cannot be completed safely; evicting the entry",
+                        meta.crate_name
+                    )
+                });
             }
-        } else {
-            expanded
         };
         let dependencies = match crate::extra_inputs::parse_dep_info_dependencies(&expanded) {
             Ok(dependencies) if !dependencies.is_empty() => dependencies,
@@ -8241,6 +8670,8 @@ fn restore_from_cache_with_memo_store(
                 );
             }
         }
+        validated_dep_info.resize(index, None);
+        validated_dep_info.push(Some((expanded != raw).then(|| expanded.into_bytes())));
     }
 
     // One platform per restore, shared across every cached file. The
@@ -8262,7 +8693,7 @@ fn restore_from_cache_with_memo_store(
     let mut exact_restores: Vec<(crate::cache_key::FileFingerprint, &str)> = Vec::new();
     let mut restored_paths: Vec<(String, PathBuf)> = Vec::with_capacity(meta.files.len());
 
-    for cached_file in &meta.files {
+    for (index, cached_file) in meta.files.iter().enumerate() {
         // Defense-in-depth trust-boundary check (kunobi-ninja/kache#211):
         // `import_downloaded_entry` already rejects unsafe names, but a name that
         // is absolute or contains `..` would escape `--out-dir` on join
@@ -8304,6 +8735,13 @@ fn restore_from_cache_with_memo_store(
             }
             _ => {}
         }
+        let dep_info = validated_dep_info
+            .get_mut(index)
+            .and_then(Option::take)
+            .map_or(
+                RustDepInfo::Unvalidated(extra_inputs),
+                RustDepInfo::Validated,
+            );
         let restored = materialize_cached_artifact(
             config.restore_max_size,
             store,
@@ -8317,7 +8755,7 @@ fn restore_from_cache_with_memo_store(
             &depinfo_configured_roots,
             &*platform,
             "rustc restore",
-            extra_inputs,
+            dep_info,
         )?;
         if let RestoredBytes::ExactBlobCopy(fingerprint) = restored {
             exact_restores.push((fingerprint, &cached_file.hash));
@@ -8330,6 +8768,30 @@ fn restore_from_cache_with_memo_store(
     maybe_verify_restored_hit(compiler, args, &restored_paths);
 
     Ok(())
+}
+
+fn expand_rust_dep_info(
+    content: &str,
+    target_dir: &Path,
+    working_dir: &Path,
+    workspace_dir: Option<&Path>,
+    configured_roots: &[(PathBuf, String, u8)],
+    extra_inputs: Option<&crate::extra_inputs::ExtraInputsSnapshot>,
+) -> Result<String> {
+    let expanded = link::rewrite_rustc_depinfo_content_with_configured_roots(
+        content,
+        target_dir,
+        working_dir,
+        workspace_dir,
+        configured_roots,
+        link::DepInfoMode::Expand,
+    );
+    match extra_inputs {
+        Some(snapshot) => snapshot
+            .merge_dep_info_content_for(&expanded, working_dir)
+            .context("completing extra_inputs dep-info"),
+        None => Ok(expanded),
+    }
 }
 
 fn read_cached_dep_info_blob(
@@ -8516,7 +8978,10 @@ fn passthrough_args(
             .into_iter()
             .chain(out_dir.as_deref())
             .collect();
-        let attempt = crate::fallback::run_for(cmd, fb, &outputs, compiler_args, env);
+        let attempt =
+            crate::fallback::run_with_status(cmd, fb, &outputs, compiler_args, env, |cmd| {
+                compile::passthrough_rustc_status(cmd, args)
+            });
         if let Some(exit_code) = attempt.terminal_code() {
             return Ok(PassthroughOutput {
                 exit_code,
@@ -8541,7 +9006,7 @@ fn passthrough_args(
     } else if let Some(direct) = &direct_args {
         cmd.args(direct);
     }
-    let status = crate::invocation::io::status(&mut cmd)
+    let status = compile::passthrough_rustc_status(&mut cmd, args)
         .with_context(|| format!("executing {}", args.rustc.display()))?;
     Ok(PassthroughOutput {
         exit_code: status.code().unwrap_or(1),
@@ -8717,9 +9182,14 @@ fn prepare_worktree_compiler_args(
     let automatic = automatic_seeding_enabled(config, args);
     let (compiler_args, looked) = if !automatic {
         let donor = config.incremental_seed_from.as_deref();
-        let looked = config.unstable && donor.is_some() && lease.needs_worktree_donor();
+        let looked = config.seed_incremental && donor.is_some() && lease.needs_worktree_donor();
         (
-            lease.worktree_compiler_args(args, donor, config.unstable),
+            lease.worktree_compiler_args(
+                args,
+                donor,
+                config.seed_incremental,
+                config.incremental_seed_max_size,
+            ),
             looked,
         )
     } else {
@@ -8731,8 +9201,17 @@ fn prepare_worktree_compiler_args(
         } else {
             Vec::new()
         };
+        if let Some(store) = crate::incremental_policy::seed_store_profile(&config.cache_dir) {
+            let read = reads_seed_store(looked, config.incremental_seed_from.is_some());
+            lease.keep_seed_in(store, config.incremental_seed_max_size, read);
+        }
         (
-            lease.worktree_compiler_args_from(args, &donors, true),
+            lease.worktree_compiler_args_from(
+                args,
+                &donors,
+                true,
+                config.incremental_seed_max_size,
+            ),
             looked,
         )
     };
@@ -8744,12 +9223,22 @@ fn prepare_worktree_compiler_args(
     (compiler_args, attempt)
 }
 
+/// Only an automatic donor search falls back to the cache directory's seeds.
+/// An explicit donor stays the only one read.
+fn reads_seed_store(looked: bool, explicit_donor: bool) -> bool {
+    looked && !explicit_donor
+}
+
 fn automatic_seeding_enabled(config: &Config, args: &RustcArgs) -> bool {
     config.seed_incremental
-        && args.inner_rustc.is_none()
-        && crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).is_some_and(
-            |version| crate::incremental_policy::compiler_supports_automatic_seed(&version),
+        && (args.inner_rustc.is_none() || args.is_clippy_chain())
+        && crate::cache_key::rustc_version_text_for(
+            args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+            args.invocation_env(),
         )
+        .is_some_and(|version| {
+            crate::incremental_policy::compiler_supports_automatic_seed(&version)
+        })
 }
 
 fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> {
@@ -8776,7 +9265,11 @@ fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> 
         let _ = store.remember_target_root_built_by(
             &target,
             workspace,
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).as_deref(),
+            crate::cache_key::rustc_version_text_for(
+                args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+                args.invocation_env(),
+            )
+            .as_deref(),
         );
     }
     let Ok(targets) = store.tracked_target_roots(0) else {
@@ -8802,9 +9295,15 @@ fn worktree_donor_profiles(
                 && kache_store::filesystem::directory_identity(&entry.path) == Some(entry.identity)
         })
         .map(|entry| entry.path.join(suffix))
-        .take(8)
+        .take(MAX_SEED_DONOR_TARGETS)
         .collect()
 }
+
+/// Build directories one compile looks through for a donor, most recent
+/// first. A donor is chosen by its published seed key, which each unit's
+/// marker states, so an older build directory serves as well as a newer one;
+/// this only bounds the walk of an unusually large registry.
+const MAX_SEED_DONOR_TARGETS: usize = 128;
 
 /// Compile under the private lease; no result enters the artifact cache.
 #[allow(clippy::too_many_arguments)]
@@ -8823,11 +9322,12 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     let kind = lease.kind();
     let (mut compiler_args, seed_attempt) =
         prepare_worktree_compiler_args(config, args, &mut lease);
+    let weight_key = scheduler::weight_key(crate_name, args);
     let permit = adaptive_lane_takes_permit(kind).then(|| {
         scheduler::begin_keyless_compile(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            &weight_key,
             args.invokes_linker(),
             config.test_lease.as_deref(),
         )
@@ -8893,8 +9393,11 @@ fn adaptive_incremental_with_event<R: Into<String>>(
             native.execute_preserving_incremental(args, &compiler_args)
         };
     }
-    if let (Some(permit), Ok(_)) = (&permit, &compile) {
-        permit.record_compile_rss(crate_name);
+    // A small incremental edit must not lower the next full build's weight.
+    if kind == crate::incremental_policy::LeaseKind::Seed
+        && let (Some(permit), Ok(_)) = (&permit, &compile)
+    {
+        permit.record_compile_rss(&weight_key);
     }
     drop(permit);
     let result = match compile {
@@ -8923,8 +9426,8 @@ fn adaptive_incremental_with_event<R: Into<String>>(
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
-    after_rustc_exit(result.exit_code, &result.stderr, &args.externs);
-    let outcome = compile_outcome(result.exit_code, result.signaled, &result.stderr);
+    after_rustc_exit(result.exit_code, &result.stderr, config, args);
+    let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     let kept = lease.finish(outcome);
     tracing::debug!(
@@ -8967,6 +9470,7 @@ thread_local! {
 }
 
 struct InvocationWrapperSettings {
+    cargo_command: Option<kache_protocol::CargoCommand>,
     progress_level: u8,
     temp_dir: Option<PathBuf>,
     daemon: Option<std::sync::Arc<crate::daemon::Daemon>>,
@@ -8996,6 +9500,7 @@ impl InvocationWrapperScope {
         daemon: Option<std::sync::Arc<crate::daemon::Daemon>>,
     ) -> Self {
         Self::enter_with_settings(Some(InvocationWrapperSettings {
+            cargo_command: crate::cargo_proxy::recorded_command(env),
             progress_level: parse_progress_level(env.var("KACHE_PROGRESS").ok().as_deref()),
             temp_dir: env.resolve(env.temp_dir()),
             daemon,
@@ -9065,6 +9570,19 @@ fn rustc_output_in(reason: &str) -> &str {
     reason.strip_prefix(UNCACHEABLE_REASON).unwrap_or_default()
 }
 
+/// The exit code of a compile whose key folded a build-script leftover it
+/// must not read (see [`crate::build_script::leftovers`]), after saying why.
+/// Unlike every other key error, this one is not passed through to rustc:
+/// the uncached compile would read the same file.
+fn leftover_reader_exit(error: &anyhow::Error) -> Option<i32> {
+    if !error.is::<crate::build_script::leftovers::CompileStopped>() {
+        return None;
+    }
+    use std::io::Write as _;
+    let _ = writeln!(crate::invocation::io::stderr(), "kache: {error:#}");
+    Some(1)
+}
+
 /// After a failed compile, the hint and the deny markers for a shared
 /// read-only `OUT_DIR` a macro could not write into. Both need rustc's words.
 /// `rustc_output` is the captured stderr of a keyed, deferred or adaptive
@@ -9076,10 +9594,27 @@ fn rustc_output_in(reason: &str) -> &str {
 /// preserve-incremental and untrusted-backend lanes, and kache's own errors.
 /// A write failure there gets rustc's error alone. Covering those lanes would
 /// mean capturing their stderr.
-fn after_rustc_exit(exit_code: i32, rustc_output: &str, externs: &[ExternDep]) {
-    if exit_code != 0 {
-        crate::out_dir_alias::after_failed_compile(rustc_output, externs);
+fn after_rustc_exit(exit_code: i32, rustc_output: &str, config: &Config, args: &RustcArgs) {
+    if exit_code == 0 {
+        return;
     }
+    if cfg!(unix)
+        && crate::out_dir_alias::is_permission_failure(rustc_output)
+        && crate::build_script::ConsumerOutDir::for_compile(config, args.invocation_env())
+            .is_some_and(|out| out.note_sealed_write_failure())
+    {
+        use std::io::Write as _;
+        let package = args
+            .invocation_env()
+            .var("CARGO_PKG_NAME")
+            .expect("Cargo package of the marked OUT_DIR");
+        let _ = writeln!(
+            crate::invocation::io::stderr(),
+            "[kache] this package's hermetic build-script OUT_DIR is read-only. Run `cargo clean -p {package}` and rebuild to use a writable OUT_DIR for this package."
+        );
+        return;
+    }
+    crate::out_dir_alias::after_failed_compile(rustc_output, &args.externs);
 }
 
 fn passthrough_with_event<R: Into<String>>(
@@ -9107,25 +9642,27 @@ fn passthrough_with_event<R: Into<String>>(
     }
     let reason = reason.into();
     let permit = (reason == "native runtime warmup").then(|| {
-        scheduler::begin_keyless_compile(
+        let weight_key = scheduler::weight_key(crate_name, args);
+        let permit = scheduler::begin_keyless_compile(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            &weight_key,
             args.invokes_linker(),
             config.test_lease.as_deref(),
-        )
+        );
+        (permit, weight_key)
     });
     let output = passthrough(
         args,
         config.fallback.as_deref(),
         config.preserve_incremental,
     )?;
-    if let Some(permit) = &permit {
-        permit.record_compile_rss(crate_name);
+    if let Some((permit, weight_key)) = &permit {
+        permit.record_compile_rss(weight_key);
     }
     drop(permit);
     let elapsed = start.elapsed().as_millis() as u64;
-    after_rustc_exit(output.exit_code, rustc_output_in(&reason), &args.externs);
+    after_rustc_exit(output.exit_code, rustc_output_in(&reason), config, args);
     log_event(
         config,
         EventInputs::passthrough(root, crate_name, elapsed, reason, &output).key_record(key_record),
@@ -9447,6 +9984,9 @@ pub(crate) struct EventInputs<'a> {
     restore_ms: u64,
     store_ms: u64,
     store_put: StorePutResult,
+    store_prepare_ms: u64,
+    debug_bundle_ms: u64,
+    post_store_ms: u64,
     passthrough_reason: String,
     skip_reason: String,
     incremental_seed: String,
@@ -9484,6 +10024,9 @@ impl<'a> EventInputs<'a> {
             restore_ms: 0,
             store_ms: 0,
             store_put: StorePutResult::default(),
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            post_store_ms: 0,
             passthrough_reason: String::new(),
             skip_reason: String::new(),
             incremental_seed: String::new(),
@@ -9583,6 +10126,21 @@ impl<'a> EventInputs<'a> {
 
     pub(crate) fn store_put(mut self, store_put: StorePutResult) -> Self {
         self.store_put = store_put;
+        self
+    }
+
+    fn store_prepare_ms(mut self, store_prepare_ms: u64) -> Self {
+        self.store_prepare_ms = store_prepare_ms;
+        self
+    }
+
+    fn debug_bundle_ms(mut self, debug_bundle_ms: u64) -> Self {
+        self.debug_bundle_ms = debug_bundle_ms;
+        self
+    }
+
+    fn post_store_ms(mut self, post_store_ms: u64) -> Self {
+        self.post_store_ms = post_store_ms;
         self
     }
 
@@ -9726,7 +10284,11 @@ pub(crate) fn store_error_for_event(error: &anyhow::Error) -> String {
 pub(crate) fn write_event(config: &Config, event: &BuildEvent) {
     let _trace = crate::phase_trace::phase("event_log");
     if let Err(error) = events::log_event_for_build(&config.event_log_path(), event) {
-        tracing::debug!(crate_name = %event.crate_name, "could not record compiler event: {error:#}");
+        tracing::debug!(
+            target: "kache::wrapper::event_log",
+            crate_name = %event.crate_name,
+            "could not record compiler event: {error:#}"
+        );
         return;
     }
     crate::opcounts::mark_event_written();
@@ -9751,6 +10313,7 @@ pub(crate) fn write_event(config: &Config, event: &BuildEvent) {
 #[derive(Clone, Default)]
 pub(crate) struct KeyEventRecord {
     fields: Option<std::collections::BTreeMap<String, String>>,
+    path_tainted_fields: std::collections::BTreeMap<String, Vec<String>>,
     env_deps: Option<std::collections::BTreeMap<String, String>>,
     externs: Option<std::collections::BTreeMap<String, String>>,
     extern_units: Option<std::collections::BTreeMap<String, String>>,
@@ -9769,6 +10332,7 @@ impl KeyEventRecord {
     fn absorb(&mut self, outputs: &crate::cache_key::KeyOutputs) {
         if let Some(fields) = &outputs.fields {
             self.fields = Some(fields.clone());
+            self.path_tainted_fields = outputs.path_tainted_fields.clone();
             self.env_deps = outputs.env_deps.clone();
         }
         self.externs = outputs.externs.clone();
@@ -9779,7 +10343,9 @@ impl KeyEventRecord {
     /// Name the terminal width an entry key was derived for, so a miss
     /// explained against a hit at another width says what changed.
     fn note_entry_key(&mut self, key: &rustc_diagnostics::EntryKey) {
-        if let (Some(columns), Some(fields)) = (key.width, self.fields.as_mut()) {
+        if let (Some(rustc_diagnostics::Derived::Width(columns)), Some(fields)) =
+            (key.derived, self.fields.as_mut())
+        {
             fields.insert("diagnostic_width".to_string(), columns.to_string());
         }
     }
@@ -9803,6 +10369,9 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         restore_ms,
         store_ms,
         store_put,
+        store_prepare_ms,
+        debug_bundle_ms,
+        post_store_ms,
         passthrough_reason,
         skip_reason,
         incremental_seed,
@@ -9889,7 +10458,9 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
             .then(|| cache_key.to_string()),
         rebuilt_path: rebuilt.primary,
         rebuilt_paths: rebuilt.paths,
-        schema: 28,
+        schema: 31,
+        cargo_command: INVOCATION_SETTINGS
+            .with_borrow(|settings| settings.as_ref().and_then(|s| s.cargo_command.clone())),
         demands: crate::demand::take(),
         session_id,
         key_ms,
@@ -9899,6 +10470,15 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         lookup_ms,
         restore_ms,
         store_ms,
+        store_prepare_ms,
+        debug_bundle_ms,
+        store_stage_ms: store_put.stage.as_millis() as u64,
+        store_hash_ms: store_put.hash.as_millis() as u64,
+        store_publish_ms: store_put.publish.as_millis() as u64,
+        store_index_ms: store_put.index.as_millis() as u64,
+        store_lock_wait_ms: store_put.lock_wait.as_millis() as u64,
+        store_durability_ms: store_put.durability.as_millis() as u64,
+        post_store_ms,
         // Phases measured outside the wrapper's own timers (schema 17): the
         // process-global accumulators, read here like the op-counters below.
         startup_ms: crate::opcounts::startup_ms(),
@@ -9954,6 +10534,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         exit_code,
         key_fields,
         key_env_deps,
+        path_tainted_fields: recorded.path_tainted_fields,
         key_diff,
         key_externs,
         key_externs_recorded,

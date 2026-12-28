@@ -1,4 +1,5 @@
 mod post_upload_gc;
+mod request_lifecycle;
 use super::*;
 use std::fs;
 use std::sync::mpsc;
@@ -814,6 +815,7 @@ async fn each_bind_gets_an_endpoint_name_of_its_own() {
 /// Bind a daemon-style listener at `path`, taking the cross-platform
 /// transport. Used by every roundtrip test to remove boilerplate.
 fn bind_listener(path: &Path) -> TokioListener {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let name = socket_name(path).expect("socket name");
     ListenerOptions::new()
         .name(name)
@@ -1326,10 +1328,12 @@ async fn config_change_restarts_only_after_running_requests_finish() {
     );
 
     drop(compile);
-    tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
-        .await
-        .expect("the daemon must restart once no request is running")
-        .unwrap();
+    assert!(
+        tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+            .await
+            .expect("the daemon must restart once no request is running")
+            .unwrap()
+    );
     assert!(!lifecycle.accepting_calls());
 }
 
@@ -1341,10 +1345,12 @@ async fn config_change_restarts_an_idle_daemon() {
         CONFIG_WATCH_TICK,
         || true,
     ));
-    tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
-        .await
-        .expect("an idle daemon must restart on a config change")
-        .unwrap();
+    assert!(
+        tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+            .await
+            .expect("an idle daemon must restart on a config change")
+            .unwrap()
+    );
     assert!(!lifecycle.accepting_calls());
 }
 
@@ -1384,10 +1390,14 @@ async fn config_watcher_stops_when_the_daemon_drains_for_another_reason() {
             lifecycle.start_drain(),
             "the watcher must not drain while a request is running (change: {change})"
         );
-        tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
-            .await
-            .unwrap_or_else(|_| panic!("another drain must stop the watcher (change: {change})"))
-            .unwrap();
+        assert!(
+            !tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+                .await
+                .unwrap_or_else(|_| panic!(
+                    "another drain must stop the watcher (change: {change})"
+                ))
+                .unwrap()
+        );
     }
 }
 
@@ -1410,6 +1420,127 @@ async fn config_watcher_skips_its_first_tick() {
     );
     assert!(lifecycle.accepting_calls());
     watcher.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn endpoint_files_report_a_deleted_or_replaced_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("d.sock");
+    let lock = dir.path().join("d.run.lock");
+    fs::write(&socket, b"").unwrap();
+    fs::write(&lock, b"").unwrap();
+    let files = EndpointFiles::capture([socket.clone(), dir.path().join("d.ctl"), lock.clone()]);
+    assert_eq!(files.0.len(), 2, "a path missing at startup is not watched");
+    assert_eq!(files.lost(), None);
+
+    // Keep the old file so the new one cannot reuse its inode.
+    fs::rename(&lock, dir.path().join("old.lock")).unwrap();
+    fs::write(&lock, b"").unwrap();
+    assert_eq!(files.lost(), Some(lock.as_path()));
+
+    let files = EndpointFiles::capture([socket.clone(), lock.clone()]);
+    assert_eq!(files.lost(), None);
+    fs::remove_file(&socket).unwrap();
+    assert_eq!(files.lost(), Some(socket.as_path()));
+
+    let parent = dir.path().join("runtime");
+    fs::create_dir(&parent).unwrap();
+    let endpoint = parent.join("daemon.sock");
+    fs::write(&endpoint, b"").unwrap();
+    let files = EndpointFiles::capture([endpoint.clone()]);
+    fs::rename(&parent, dir.path().join("removed")).unwrap();
+    fs::write(&parent, b"").unwrap();
+    assert_eq!(files.lost(), Some(endpoint.as_path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watched_link_is_lost_once_its_target_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let link = dir.path().join("cache");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let files = EndpointFiles::capture([link.clone()]);
+    assert_eq!(files.lost(), None);
+
+    // Keep the old directory so the new one cannot reuse its inode.
+    fs::rename(&target, dir.path().join("old")).unwrap();
+    assert_eq!(files.lost(), Some(link.as_path()), "the target is gone");
+    fs::create_dir(&target).unwrap();
+    assert_eq!(files.lost(), Some(link.as_path()), "another directory");
+}
+
+#[tokio::test]
+async fn endpoint_loss_restarts_only_after_running_requests_finish() {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let compile = lifecycle.begin().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = tokio::spawn(drain_when_endpoint_lost(
+        Arc::clone(&lifecycle),
+        CONFIG_WATCH_TICK,
+        counted_config_check(&calls, true),
+    ));
+
+    wait_for_config_checks(&calls, 1).await;
+    tokio::time::sleep(CONFIG_WATCH_TICK * 20).await;
+    assert!(
+        lifecycle.accepting_calls(),
+        "a lost endpoint must not drain the daemon while a request is running"
+    );
+    assert!(!watcher.is_finished());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a loss already seen must not be checked again"
+    );
+
+    drop(compile);
+    let drained = tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+        .await
+        .expect("the daemon must restart once no request is running")
+        .unwrap();
+    assert!(drained, "the watcher must report that it closed admission");
+    assert!(!lifecycle.accepting_calls());
+}
+
+#[tokio::test]
+async fn present_endpoint_keeps_the_daemon_running() {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = tokio::spawn(drain_when_endpoint_lost(
+        Arc::clone(&lifecycle),
+        CONFIG_WATCH_TICK,
+        counted_config_check(&calls, false),
+    ));
+
+    wait_for_config_checks(&calls, 20).await;
+    assert!(lifecycle.accepting_calls());
+    assert!(!watcher.is_finished());
+    watcher.abort();
+}
+
+#[tokio::test]
+async fn endpoint_watcher_reports_no_loss_when_the_daemon_drains_for_another_reason() {
+    for lost in [false, true] {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let _compile = lifecycle.begin().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let watcher = tokio::spawn(drain_when_endpoint_lost(
+            Arc::clone(&lifecycle),
+            CONFIG_WATCH_TICK,
+            counted_config_check(&calls, lost),
+        ));
+
+        wait_for_config_checks(&calls, 1).await;
+        assert!(lifecycle.start_drain(), "lost: {lost}");
+        let drained = tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+            .await
+            .unwrap_or_else(|_| panic!("another drain must stop the watcher (lost: {lost})"))
+            .unwrap();
+        assert!(!drained, "lost: {lost}");
+    }
 }
 
 struct GatedMissBackend {
@@ -1699,6 +1830,105 @@ async fn test_send_request_with_timeout_bounds_unresponsive_daemon() {
     server.abort();
 }
 
+#[cfg(unix)]
+#[test]
+fn prepare_socket_dir_preserves_the_store_and_secures_dedicated_runtimes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let chmod = |p: &Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let mut config = test_config(&store);
+    // Linux Nix seccomp denies chmod(S_ISGID). Both kinds of shared store
+    // must retain every permission bit that the filesystem actually granted.
+    if let Err(err) = std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o2750)) {
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        chmod(&store, 0o750);
+    }
+    let shared_mode = mode(&store);
+    assert!(matches!(shared_mode, 0o750 | 0o2750));
+    let socket = config.socket_path();
+    prepare_daemon_socket_dir(&config, &socket).unwrap();
+    assert_eq!(mode(&store), shared_mode);
+    assert_eq!(mode(socket.parent().unwrap()) & 0o777, 0o700);
+    config.socket_path_override = Some(store.join("custom.sock"));
+    assert!(prepare_daemon_socket_dir(&config, &config.socket_path()).is_err());
+    assert_eq!(mode(&store), shared_mode);
+
+    let dedicated = temp.path().join("runtime");
+    std::fs::create_dir(&dedicated).unwrap();
+    chmod(&dedicated, 0o755);
+    config.runtime_dir = dedicated.clone();
+    config.socket_path_override = None;
+    prepare_daemon_socket_dir(&config, &config.socket_path()).unwrap();
+    assert_eq!(mode(&dedicated), 0o700);
+    assert_eq!(mode(&store), shared_mode);
+
+    chmod(&dedicated, 0o770);
+    assert!(prepare_daemon_socket_dir(&config, &config.socket_path()).is_err());
+    assert_eq!(mode(&dedicated), 0o770);
+    let custom = temp.path().join("custom");
+    std::fs::create_dir(&custom).unwrap();
+    config.socket_path_override = Some(custom.join("kache.sock"));
+    chmod(&custom, 0o755);
+    prepare_daemon_socket_dir(&config, &config.socket_path()).unwrap();
+    assert_eq!(mode(&custom), 0o700);
+    chmod(&custom, 0o707);
+    assert!(prepare_daemon_socket_dir(&config, &config.socket_path()).is_err());
+    assert_eq!(mode(&custom), 0o707);
+    config.socket_path_override = None;
+
+    let alias = temp.path().join("alias");
+    symlink(&store, &alias).unwrap();
+    config.runtime_dir = alias;
+    assert!(prepare_daemon_socket_dir(&config, &config.socket_path()).is_err());
+    assert_eq!(mode(&store), shared_mode);
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_automatic_endpoint_explains_how_to_start_the_daemon() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut config = test_config(fixture.path());
+    config.shared_store_socket = Err("no usable account runtime".into());
+    let error = super::lifecycle_client::ensure_outcome(&config, false).unwrap_err();
+    assert!(error.to_string().contains("set KACHE_RUNTIME_DIR"));
+    assert!(!config.cache_dir.join("ipc").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_writers_cannot_replace_the_ipc_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let container = temp.path().join("container");
+    let root = container.join("store");
+    std::fs::create_dir_all(&root).unwrap();
+    let config = test_config(&root);
+    for writable in [&root, &container] {
+        std::fs::set_permissions(writable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let error = prepare_daemon_socket_dir(&config, &config.socket_path()).unwrap_err();
+        assert!(error.to_string().contains("KACHE_RUNTIME_DIR"));
+        std::fs::set_permissions(writable, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let bridge = temp.path().join("bridge");
+    let hidden = container.join("nested");
+    std::fs::create_dir_all(hidden.join("another")).unwrap();
+    symlink(&hidden, &bridge).unwrap();
+    std::fs::set_permissions(&container, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let bridged = test_config(&bridge.join("another"));
+    assert!(prepare_daemon_socket_dir(&bridged, &bridged.socket_path()).is_err());
+    std::fs::set_permissions(&container, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let alias = temp.path().join("aliased-store");
+    symlink(&root, &alias).unwrap();
+    let config = test_config(&alias);
+    assert!(prepare_daemon_socket_dir(&config, &config.socket_path()).is_err());
+    assert!(!root.join("ipc").exists());
+}
+
 pub(super) fn test_config(dir: &Path) -> Config {
     Config {
         blaze: false,
@@ -1735,11 +1965,16 @@ pub(super) fn test_config(dir: &Path) -> Config {
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
         scheduler_slots: None,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
         build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
@@ -1747,6 +1982,8 @@ pub(super) fn test_config(dir: &Path) -> Config {
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -1755,6 +1992,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         cache_dir: dir.to_path_buf(),
         runtime_dir: dir.to_path_buf(),
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         max_size: 50 * 1024 * 1024, // 50 MiB
         remote: None,
         remote_error: None,
@@ -1769,6 +2007,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         adaptive_incremental: true,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -1778,6 +2017,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2182,7 +2422,15 @@ fn foreground_startup_rejects_a_file_in_place_of_the_runtime_directory() {
     config.runtime_dir = dir.path().join("runtime");
     fs::write(&config.runtime_dir, b"not a directory").unwrap();
     let provenance = crate::config::config_file_provenance_at(dir.path().join("config.toml"));
-    assert!(run_server(&config, &provenance, None).is_err());
+    assert!(
+        run_server(
+            &config,
+            &provenance,
+            &crate::invocation::InvocationEnv::capture(),
+            None
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2209,6 +2457,10 @@ async fn server_main_binds_socket_and_handles_shutdown() {
         server_main(
             &server_config,
             &provenance,
+            crate::config::config_file_watcher_for(
+                &provenance,
+                &crate::invocation::InvocationEnv::capture(),
+            ),
             coord,
             None,
             PathBuf::from("Cargo.lock"),
@@ -2274,6 +2526,55 @@ async fn server_main_binds_socket_and_handles_shutdown() {
     assert!(
         !socket_path.exists(),
         "server_main should remove its socket during shutdown"
+    );
+}
+
+/// kunobi-ninja/kache#2188: a daemon whose socket is deleted exits with an
+/// error, so its service manager starts one that clients can reach.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_main_exits_with_an_error_when_its_socket_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.daemon_idle_timeout_secs = 0;
+    config.prefetch_enabled = false;
+    let socket_path = config.socket_path();
+    let coord = DaemonCoordFile::for_socket(&socket_path);
+    let server_config = config.clone();
+    let provenance = crate::config::config_file_provenance_at(dir.path().join("config.toml"));
+    let server = tokio::spawn(async move {
+        server_main(
+            &server_config,
+            &provenance,
+            || false,
+            coord,
+            None,
+            PathBuf::from("Cargo.lock"),
+            DaemonCapacity::discover(server_config.daemon_execution_concurrency),
+        )
+        .await
+    });
+
+    let ready_socket = socket_path.clone();
+    let ready = tokio::task::spawn_blocking(move || {
+        kunobi_daemon::readiness::wait_until(Instant::now() + Duration::from_secs(5), |deadline| {
+            lifecycle_client::current_socket(&ready_socket, deadline)
+        })
+        .map(|proof| proof.is_some())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(ready, "server_main must bind its configured socket");
+
+    fs::remove_file(&socket_path).unwrap();
+    let result = tokio::time::timeout(DAEMON_ENDPOINT_WATCH_INTERVAL * 4, server)
+        .await
+        .expect("server_main must stop once its socket is deleted")
+        .expect("server_main task should not panic");
+    assert!(
+        result.is_err(),
+        "a daemon that lost its socket must exit with an error"
     );
 }
 
@@ -2579,6 +2880,34 @@ fn coordinator_cleanup_removes_only_this_process_and_build() {
             );
         }
     }
+}
+
+#[test]
+fn coordinator_heartbeat_refreshes_only_its_own_ready_record() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let coord = DaemonCoordFile::for_socket(&socket);
+    let mut ready = coord.state(DaemonPhase::Ready);
+    ready.updated_at_ms = 1;
+    write_json_atomically(&coord.path, &ready).unwrap();
+    coord.refresh_ready().unwrap();
+    assert!(read_daemon_state(&socket).unwrap().updated_at_ms > 1);
+
+    let mut other_pid = ready.clone();
+    other_pid.pid = ready.pid.wrapping_add(1);
+    let mut other_build = ready.clone();
+    other_build.build_epoch = ready.build_epoch.wrapping_add(1);
+    let mut starting = ready;
+    starting.phase = DaemonPhase::Starting;
+    for record in [other_pid, other_build, starting] {
+        write_json_atomically(&coord.path, &record).unwrap();
+        coord.refresh_ready().unwrap();
+        assert_eq!(read_daemon_state(&socket).unwrap(), record);
+    }
+
+    drop(DaemonCoordGuard::new(coord.path.clone()));
+    coord.refresh_ready().unwrap();
+    assert!(!coord.path.exists());
 }
 
 #[test]
@@ -3303,6 +3632,224 @@ fn test_handle_gc_reports_lock_skip() {
         .unwrap();
     assert!(report.total.skipped);
     assert_eq!(report.total.entries_evicted, 0);
+}
+
+// Leave a real store lock old enough for GC to remove it.
+fn stale_gc_key_lock(config: &Config) -> PathBuf {
+    let store = Store::open(config).unwrap();
+    let key = blake3::hash(b"stale").to_hex();
+    drop(
+        store
+            .try_lock(key.as_str())
+            .unwrap()
+            .expect("fresh key lock"),
+    );
+    let path = store.entry_dir(key.as_str()).with_extension("lock");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    path
+}
+
+/// A periodic sweep that finds a store's `gc.lock` held (an automatic size
+/// sweep ranking for minutes) asks again for that store alone after a pause,
+/// instead of leaving its age pass and housekeeping to the next interval, six
+/// hours on. A store still held after the retries is left to the timer.
+#[tokio::test]
+async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(&dir.path().join("main"));
+    let shard_dir = dir.path().join("shard");
+    config.volume_stores = vec![crate::config::VolumeStore {
+        volume: shard_dir.to_string_lossy().into_owned(),
+        store: shard_dir,
+        max_size: None,
+    }];
+    let shard = config.for_volume_store(&config.volume_stores[0], |_| None);
+    let main = Store::open(&config).unwrap();
+    Store::open(&shard).unwrap();
+    let main_lock = stale_gc_key_lock(&config);
+    let shard_lock = stale_gc_key_lock(&shard);
+    let global_marker = config.runtime_dir.join(".build-sessions/old");
+    std::fs::create_dir_all(global_marker.parent().unwrap()).unwrap();
+    std::fs::File::create(&global_marker)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(172_800))
+        .unwrap();
+    let daemon = Daemon::new(config);
+    let sweep = |stores| std::future::ready(daemon.periodic_gc(stores));
+
+    // The main store held through every try: the first sweep sweeps the
+    // shard, the retries ask for the main store alone, then stop. Each pause
+    // notes whether the shard's lock went and puts it back.
+    let held = main.try_gc_lock().unwrap().expect("gc lock");
+    let mut shard_swept = Vec::new();
+    let started = run_periodic_gc(
+        sweep,
+        |pause| {
+            assert_eq!(pause, Duration::from_secs(600));
+            assert!(shard_swept.len() < 2, "at most two retries, so two pauses");
+            shard_swept.push(!shard_lock.exists());
+            stale_gc_key_lock(&shard);
+            std::future::ready(())
+        },
+        PERIODIC_GC_RETRY,
+        2,
+    )
+    .await;
+    assert_eq!(started, 3, "one sweep and two retries");
+    assert_eq!(
+        shard_swept,
+        [true, false],
+        "only the first sweep swept the shard"
+    );
+    assert!(shard_lock.exists(), "the last retry left the shard alone");
+    assert!(
+        main_lock.exists(),
+        "no sweep of the main store ran while it was held"
+    );
+
+    assert!(
+        global_marker.exists(),
+        "shard GC must leave main runtime files alone"
+    );
+
+    // Let go during the first pause: the retry sweeps the main store.
+    let held = std::cell::Cell::new(Some(held));
+    let mut pauses = 0;
+    let started = run_periodic_gc(
+        sweep,
+        |_| {
+            pauses += 1;
+            held.take();
+            std::future::ready(())
+        },
+        PERIODIC_GC_RETRY,
+        PERIODIC_GC_RETRIES,
+    )
+    .await;
+    assert_eq!((started, pauses), (2, 1));
+    assert!(
+        !main_lock.exists(),
+        "the retry ran the main store's housekeeping"
+    );
+
+    assert!(
+        !global_marker.exists(),
+        "the main sweep must prune the runtime marker"
+    );
+
+    // A held shard is asked again too, and swept once let go.
+    let shard_store = Store::open(&shard).unwrap();
+    let shard_lock = stale_gc_key_lock(&shard);
+    let held = std::cell::Cell::new(Some(shard_store.try_gc_lock().unwrap().expect("gc lock")));
+    let started = run_periodic_gc(
+        sweep,
+        |_| {
+            held.take();
+            std::future::ready(())
+        },
+        PERIODIC_GC_RETRY,
+        PERIODIC_GC_RETRIES,
+    )
+    .await;
+    assert_eq!(started, 2);
+    assert!(!shard_lock.exists(), "the retry swept the shard");
+
+    // A held shard whose volume went away during the pause (its index gone)
+    // is not opened again, which would create the store on the mount point.
+    stale_gc_key_lock(&shard);
+    let held = std::cell::Cell::new(Some(shard_store.try_gc_lock().unwrap().expect("gc lock")));
+    drop(shard_store);
+    let started = run_periodic_gc(
+        sweep,
+        |_| {
+            held.take();
+            std::fs::remove_dir_all(&shard.cache_dir).unwrap();
+            std::future::ready(())
+        },
+        PERIODIC_GC_RETRY,
+        PERIODIC_GC_RETRIES,
+    )
+    .await;
+    assert_eq!(started, 2);
+    assert!(
+        !shard.cache_dir.exists(),
+        "the retry left the gone shard alone"
+    );
+}
+
+#[test]
+fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(&dir.path().join("main"));
+    let index = config.index_db_path();
+    let missing = dir.path().join("missing");
+    config.volume_stores.push(crate::config::VolumeStore {
+        volume: "volume".into(),
+        store: missing.clone(),
+        max_size: None,
+    });
+    config.volume_stores.push(crate::config::VolumeStore {
+        volume: "main-alias".into(),
+        store: config.cache_dir.clone(),
+        max_size: Some(1),
+    });
+    let daemon = Daemon::new(config);
+    assert!(daemon.periodic_gc(None).is_empty());
+    assert!(index.is_file());
+    assert!(!missing.exists());
+
+    let store = Store::open(&daemon.config).unwrap();
+    let _lock = store.try_gc_lock().unwrap().unwrap();
+    assert_eq!(
+        daemon.periodic_gc(None).as_slice(),
+        std::slice::from_ref(&daemon.config.cache_dir)
+    );
+}
+
+#[test]
+fn periodic_gc_keeps_sweeping_shards_when_the_main_store_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(&dir.path().join("main"));
+    std::fs::write(&config.cache_dir, b"cannot open this file as a store").unwrap();
+    for name in ["healthy", "busy"] {
+        config.volume_stores.push(crate::config::VolumeStore {
+            volume: name.into(),
+            store: dir.path().join(name),
+            max_size: None,
+        });
+    }
+    let healthy = config.for_volume_store(&config.volume_stores[0], |_| None);
+    let busy = config.for_volume_store(&config.volume_stores[1], |_| None);
+    // A second configured volume can use the same underlying shard directory.
+    let mut also_busy = config.volume_stores[1].clone();
+    also_busy.volume = "another-volume".into();
+    config.volume_stores.push(also_busy);
+    let healthy_lock = stale_gc_key_lock(&healthy);
+    let busy_lock = stale_gc_key_lock(&busy);
+    let store = Store::open(&busy).unwrap();
+    let held = store.try_gc_lock().unwrap().unwrap();
+    let daemon = Daemon::new(config);
+    let pending = daemon.periodic_gc(None);
+    assert_eq!(pending.as_slice(), std::slice::from_ref(&busy.cache_dir));
+    assert!(!healthy_lock.exists());
+    assert!(busy_lock.exists());
+
+    let healthy_lock = stale_gc_key_lock(&healthy);
+    drop(held);
+    assert!(daemon.periodic_gc(Some(pending)).is_empty());
+    assert!(
+        healthy_lock.exists(),
+        "the successful shard was swept twice"
+    );
+    assert!(
+        !busy_lock.exists(),
+        "the previously locked shard was skipped"
+    );
 }
 
 #[test]
@@ -4694,12 +5241,32 @@ fn test_run_gc_cleans_registered_incremental_dirs_once() {
     let incremental_dir = dir.path().join("workspace/target/debug/incremental");
     std::fs::create_dir_all(&incremental_dir).unwrap();
     std::fs::write(incremental_dir.join("junk"), b"tmp").unwrap();
+    let cargo_lock = dir.path().join("workspace/target/debug/.cargo-lock");
+    std::fs::write(&cargo_lock, b"").unwrap();
 
     let store = Store::open(&config).unwrap();
     store.remember_incremental_dir(&incremental_dir).unwrap();
     drop(store);
 
     let daemon = Daemon::new(config.clone());
+    // A build without kache holds the profile and writes there.
+    let build = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cargo_lock)
+        .unwrap();
+    build.lock().unwrap();
+    daemon
+        .run_gc(
+            GcPolicy::Automatic {
+                max_age_hours: daemon.config.gc_max_age_hours,
+            },
+            GcDriver::Requested,
+        )
+        .unwrap();
+    assert!(incremental_dir.join("junk").is_file(), "a busy dir stays");
+    build.unlock().unwrap();
+    drop(build);
+
     let stats = daemon
         .run_gc(
             GcPolicy::Automatic {
@@ -5198,7 +5765,7 @@ fn test_handle_stats_empty_store() {
     assert_eq!(eff.cache_dir, dir.path().display().to_string());
     assert_eq!(
         eff.socket_path,
-        dir.path().join("daemon.sock").display().to_string()
+        daemon.config.socket_path().display().to_string()
     );
     assert!(eff.started_at_ms > 0, "startup capture stamps a time");
     assert!(eff.config_fingerprint.is_some());
@@ -5256,6 +5823,7 @@ fn hash_files_request(file: &Path) -> (HashFilesRequest, i64) {
             mtime_ns,
             ctime_ns,
             inode: fingerprint.inode,
+            refs_id: fingerprint.refs_id,
         }],
     };
     let settles_at = mtime_ns.max(ctime_ns) + crate::cache_key::HASH_SETTLE_NS;
@@ -5282,6 +5850,7 @@ fn weak_windows_hash_requests_never_use_or_fill_daemon_memory() {
                 mtime_ns: file.mtime_ns,
                 ctime_ns: file.ctime_ns,
                 inode: file.inode,
+                refs_id: file.refs_id,
             },
             "legacy stale hash".into(),
         );
@@ -5818,6 +6387,7 @@ async fn test_socket_hash_files_missing_file_reports_error_result() {
         mtime_ns: 0,
         ctime_ns: 0,
         inode: 0,
+        refs_id: None,
     };
 
     let daemon = Arc::new(Daemon::new(config));
@@ -5854,6 +6424,7 @@ fn send_hash_files_request_missing_socket_errors() {
         mtime_ns: 0,
         ctime_ns: 0,
         inode: 0,
+        refs_id: None,
     };
     let err =
         send_hash_files_request(&socket_path, vec![req]).expect_err("missing socket -> error");
@@ -5869,6 +6440,7 @@ fn hash_files_response_parser_handles_results_error_and_malformed() {
         mtime_ns: 2,
         ctime_ns: 3,
         inode: 4,
+        refs_id: None,
         hash: Some("abc".into()),
         cache_hit: false,
         bytes_hashed: 1,
@@ -5949,6 +6521,7 @@ async fn test_socket_build_started_roundtrip_without_remote() {
                 namespace: Some("ns".into()),
                 cargo_lock_deps: vec![],
                 identity_key: None,
+                manifest_key: None,
                 lock_path: None,
             },
             client_epoch: 0,
@@ -6033,6 +6606,7 @@ fn seed_cc_store_entry(config: &Config, cache_key: &str, crate_name: &str, dir: 
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 }
@@ -7416,6 +7990,7 @@ async fn test_handle_build_started_falls_back_to_local_planning() {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: Some("id/cold-build".into()),
+            manifest_key: None,
             lock_path: None,
         },
         client_epoch: 0,
@@ -7640,6 +8215,7 @@ fn packed_prefetch_context_is_derived_from_a_complete_build_intent() {
         namespace: Some("linux/toolchain/release".into()),
         cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
         identity_key: None,
+        manifest_key: None,
         lock_path: None,
     };
     let context = PackPrefetchContext::from_intent(&intent)
@@ -8385,12 +8961,21 @@ async fn packed_receipt_survives_cancellation_after_body_before_import() {
     );
 }
 
-/// Entries imported from a seeded pack catalog. The catalog is found by
-/// a LIST, so none are imported when listing is off or was refused.
-async fn packed_imports_with_listing(listing: bool, refused: bool) -> usize {
+enum TestCatalogHead {
+    Missing,
+    Valid,
+    Invalid,
+}
+
+async fn packed_imports_with_discovery(
+    listing: bool,
+    refused: bool,
+    head: Option<TestCatalogHead>,
+) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_config(dir.path());
     config.remote_key_listing = listing;
+    config.prefetch_catalog_head = head.is_some();
     config.remote = Some(test_remote_config());
     let remote = config.remote.clone().unwrap();
     let backend = test_remote_backend();
@@ -8418,6 +9003,28 @@ async fn packed_imports_with_listing(listing: bool, refused: bool) -> usize {
         None,
     )
     .await;
+    if let Some(head) = head {
+        use TestCatalogHead::{Invalid, Missing, Valid};
+        let prefix = crate::remote_pack::catalog_prefix("prefix", &context.selector).unwrap();
+        let key = format!("prefix/v4/prefetch/catalogs/{}/head.json", context.selector);
+        let objects = backend.list(&prefix).await.unwrap();
+        let reference =
+            crate::remote_pack::latest_catalog_object("prefix", &context.selector, &objects)
+                .unwrap()
+                .unwrap();
+        let digest = match head {
+            Missing => None,
+            Valid => Some(reference.digest.as_str()),
+            Invalid => Some("../../other-prefix"),
+        };
+        if let Some(digest) = digest {
+            let pointer = serde_json::json!({
+                "created_at_ms": reference.created_at_ms,
+                "digest": digest,
+            });
+            put_test_object(&backend, &key, &serde_json::to_vec(&pointer).unwrap()).await;
+        }
+    }
     let candidates = vec![(key.clone(), "serde".to_string(), daemon.entry_dir_for(&key))];
     let v3 = daemon.v3_remote().await.unwrap();
     daemon
@@ -8438,10 +9045,27 @@ async fn packed_imports_with_listing(listing: bool, refused: bool) -> usize {
 }
 
 #[tokio::test]
-async fn packed_prefetch_skips_the_catalog_when_listing_is_off_or_refused() {
-    assert_eq!(packed_imports_with_listing(true, false).await, 1);
-    assert_eq!(packed_imports_with_listing(false, false).await, 0);
-    assert_eq!(packed_imports_with_listing(true, true).await, 0);
+async fn packed_prefetch_discovers_catalogs_by_list_or_exact_key() {
+    assert_eq!(packed_imports_with_discovery(true, false, None).await, 1);
+    assert_eq!(packed_imports_with_discovery(false, false, None).await, 0);
+    assert_eq!(packed_imports_with_discovery(true, true, None).await, 0);
+    use TestCatalogHead::{Invalid, Missing, Valid};
+    assert_eq!(
+        packed_imports_with_discovery(false, false, Some(Valid)).await,
+        1
+    );
+    assert_eq!(
+        packed_imports_with_discovery(true, true, Some(Valid)).await,
+        1
+    );
+    assert_eq!(
+        packed_imports_with_discovery(false, false, Some(Missing)).await,
+        0
+    );
+    assert_eq!(
+        packed_imports_with_discovery(false, false, Some(Invalid)).await,
+        0
+    );
 }
 
 #[test]
@@ -12233,6 +12857,7 @@ fn test_hash_files_request_serde() {
             mtime_ns: 456,
             ctime_ns: 789,
             inode: 1011,
+            refs_id: None,
         }],
     });
     let json = serde_json::to_string(&req).unwrap();
@@ -12701,8 +13326,9 @@ impl crate::remote_backend::RemoteBackend for StallingGetBackend {
 /// GET blocks the polling thread. An async `pending()` still lets the
 /// handler's deadline run; this one does not.
 struct BlockingGetBackend {
-    started: AtomicBool,
-    finished: AtomicBool,
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: std::sync::Mutex<mpsc::Receiver<()>>,
+    finished: mpsc::Sender<()>,
 }
 
 #[async_trait::async_trait]
@@ -12716,9 +13342,14 @@ impl crate::remote_backend::RemoteBackend for BlockingGetBackend {
         _key: &str,
         _max_bytes: Option<u64>,
     ) -> Result<Option<crate::remote_backend::GetObject>> {
-        self.started.store(true, Ordering::SeqCst);
-        std::thread::sleep(BLOCKING_REMOTE_OP);
-        self.finished.store(true, Ordering::SeqCst);
+        let _ = self.started.send(());
+        let released = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(BLOCKING_GET_WATCHDOG);
+        let _ = self.finished.send(());
+        released.context("blocked test GET was not released")?;
         Ok(None)
     }
 
@@ -13509,6 +14140,126 @@ async fn abandoned_compile_download_does_not_take_a_later_permit() {
     );
 }
 
+/// Hold a second request open on the demand download's connection while
+/// the download finishes. The response must survive its worker's exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compile_download_connection_survives_the_download_thread() {
+    use axum::{Router, extract::ConnectInfo, routing::get};
+    use std::net::SocketAddr;
+    use tokio::sync::{Notify, Semaphore, oneshot, watch};
+
+    // Hyper races a fresh dial against a connection returning to the pool.
+    // Admit just the first dial so scheduling cannot choose a second socket.
+    struct SingleDial(SocketAddr, Arc<Semaphore>);
+    impl reqwest::dns::Resolve for SingleDial {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let address = self.0;
+            let permits = Arc::clone(&self.1);
+            Box::pin(async move {
+                permits.acquire().await?.forget();
+                Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+            })
+        }
+    }
+
+    crate::planner_client::ensure_crypto_provider();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let second_started = Arc::new(Notify::new());
+    let second_seen = Arc::clone(&second_started);
+    let (release, released) = watch::channel(false);
+    let app = Router::new()
+        .route(
+            "/first",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+        )
+        .route(
+            "/second",
+            get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                let second_seen = Arc::clone(&second_seen);
+                let mut released = released.clone();
+                async move {
+                    second_seen.notify_one();
+                    released
+                        .wait_for(|done| *done)
+                        .await
+                        .expect("release the response");
+                    peer.to_string()
+                }
+            }),
+        );
+    let (shutdown, stop) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop.await;
+        })
+        .await
+        .expect("serve test requests");
+    });
+
+    let timeout = Duration::from_secs(10);
+    let dials = Arc::new(Semaphore::new(1));
+    let client = reqwest::Client::builder()
+        .dns_resolver(SingleDial(address, Arc::clone(&dials)))
+        .http1_only()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .unwrap();
+    let base = format!("http://fixture.invalid:{}", address.port());
+    let first_request = client.get(format!("{base}/first"));
+    let (first_read, idle) = oneshot::channel();
+    let download = tokio::spawn(finish_compile_remote_download(
+        RemoteDeadline::from_millis(10_000),
+        async move {
+            let first = first_request
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            first_read.send(()).expect("announce the idle connection");
+            second_started.notified().await;
+            Ok(first)
+        },
+    ));
+    tokio::time::timeout(timeout, idle)
+        .await
+        .expect("first GET deadline")
+        .expect("first GET finished");
+    let second = tokio::spawn(client.get(format!("{base}/second")).send());
+    let first_peer = download
+        .await
+        .expect("download task")
+        .expect("demand download");
+    release.send(true).expect("release the second response");
+    let second_peer = second
+        .await
+        .expect("second GET task")
+        .expect("pooled connection after worker exit")
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    dials.close();
+    drop(client);
+    shutdown.send(()).expect("request server shutdown");
+    tokio::time::timeout(timeout, server)
+        .await
+        .expect("server shutdown deadline")
+        .expect("server task");
+    assert_eq!(
+        first_peer, second_peer,
+        "both requests must use the same TCP connection"
+    );
+}
+
 #[tokio::test]
 async fn demand_queue_errors_preserve_prior_remote_failures() {
     let dir = tempfile::tempdir().unwrap();
@@ -13592,6 +14343,7 @@ async fn test_restore_deadline_returns_miss_instead_of_hanging() {
 /// handler's budget. The client gets a miss (local compile), stats is not
 /// stuck behind that handler, and shutdown does not wait the op out.
 const BLOCKING_REMOTE_OP: Duration = Duration::from_secs(3);
+const BLOCKING_GET_WATCHDOG: Duration = Duration::from_secs(15);
 
 #[tokio::test]
 async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
@@ -13631,14 +14383,19 @@ async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
     );
 
     let dir = tempfile::tempdir().unwrap();
+    let (started_get, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = mpsc::channel();
+    let (finished, completion) = mpsc::channel();
     let backend = Arc::new(BlockingGetBackend {
-        started: AtomicBool::new(false),
-        finished: AtomicBool::new(false),
+        started: started_get,
+        release: std::sync::Mutex::new(gate),
+        finished,
     });
     let mut config = test_config(dir.path());
     config.remote = Some(test_remote_config());
-    config.remote_restore_timeout_secs = 1;
-    config.demand_timeout_secs = 1;
+    // The configured limits must outlast the watchdog to exercise the request budget.
+    config.remote_restore_timeout_secs = 60;
+    config.demand_timeout_secs = 60;
     let daemon = Arc::new(Daemon::new(config));
     daemon.signal_warming_complete();
     assert!(
@@ -13653,6 +14410,19 @@ async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
         .key_cache
         .populate(HashMap::from([(check.key.clone(), "serde".to_string())]))
         .await;
+
+    // A second in the handler queue exhausts this explicit budget, but not the
+    // legacy 3s fallback. The same request with a fresh accept time must reach GET.
+    let queued = daemon
+        .handle_remote_check_started_at(&check, Instant::now() - Duration::from_secs(1))
+        .await;
+    assert!(queued.ok);
+    assert_eq!(queued.found, Some(false));
+    assert_eq!(
+        starts.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+        "the expired wire budget must prevent GET"
+    );
 
     let socket_path = daemon.config.socket_path();
     let listener = bind_listener(&socket_path);
@@ -13683,14 +14453,10 @@ async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
     let remote_client =
         tokio::spawn(async move { client_roundtrip(&remote_socket, &request).await });
 
-    let backend_for_wait = Arc::clone(&backend);
-    tokio::time::timeout(Duration::from_secs(2), async move {
-        while !backend_for_wait.started.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the remote op must start");
+    tokio::time::timeout(BLOCKING_GET_WATCHDOG, starts.recv())
+        .await
+        .expect("the remote op must start")
+        .expect("backend still available");
 
     let stats_socket = socket_path.clone();
     let stats_client = tokio::spawn(async move {
@@ -13709,10 +14475,18 @@ async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
         .await
     });
 
-    let remote_response = remote_client.await.expect("remote client");
-    let stats_response = stats_client.await.expect("stats client");
-    let elapsed = started.elapsed();
-    server.await.expect("server");
+    let (remote_response, stats_response) = tokio::time::timeout(BLOCKING_GET_WATCHDOG, async {
+        let remote_response = remote_client.await.expect("remote client");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "the remote check returned before its requested deadline"
+        );
+        let stats_response = stats_client.await.expect("stats client");
+        server.await.expect("server");
+        (remote_response, stats_response)
+    })
+    .await
+    .expect("the request deadline must free the only handler for stats");
 
     assert!(remote_response.ok);
     assert_eq!(remote_response.found, Some(false));
@@ -13722,14 +14496,15 @@ async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
     );
     assert!(stats_response.ok, "stats must answer: {stats_response:?}");
     assert!(stats_response.stats.is_some());
-    assert!(
-        !backend.finished.load(Ordering::SeqCst),
+    assert_eq!(
+        completion.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
         "the handler waited for the remote op to finish"
     );
-    assert!(
-        elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
-        "handler and stats must return at the 800ms budget, not after the {BLOCKING_REMOTE_OP:?} op, took {elapsed:?}"
-    );
+    release.send(()).expect("release the remote GET");
+    completion
+        .recv_timeout(BLOCKING_GET_WATCHDOG)
+        .expect("remote GET exited");
     assert_eq!(
         daemon
             .transfer_counters
@@ -14931,15 +15706,17 @@ fn first_upload_intent_requires_a_committed_local_payload() {
     assert!(!upload_spool_path(&config, &key).exists());
 }
 
+/// Publishing an intent never waits for a sweep, and a sweep keeps the entry
+/// of an intent published before it or while it runs.
 #[test]
-fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
+fn an_upload_intent_neither_waits_for_a_sweep_nor_loses_its_entry_to_one() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let key = test_cache_key("upload-gc-ordering");
     seed_store_entry(&config, &key, "serde", dir.path());
     let store = Store::open(&config).unwrap();
     store.set_last_accessed_for_test(&key, "-48 hours");
-    let held_gc = store.acquire_gc_lock().unwrap();
+    let _sweep = store.acquire_gc_lock().unwrap();
     let job = UploadJob {
         key: key.clone(),
         entry_dir: "/ignored".into(),
@@ -14947,40 +15724,15 @@ fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
         client_epoch: 0,
         client_version: None,
     };
-    let path = upload_spool_path(&config, &key);
     let publisher_config = config.clone();
-    let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
-    let publisher = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        done_tx
-            .send(persist_upload_job(&publisher_config, &job))
-            .unwrap();
-    });
-
-    started_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("publisher started");
-    match done_rx.recv_timeout(Duration::from_millis(100)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-        other => panic!("publisher must wait behind GC, got {other:?}"),
-    }
-    assert!(
-        !path.exists(),
-        "GC-first ordering must not publish outside gc.lock"
-    );
-
-    drop(held_gc);
+    std::thread::spawn(move || done_tx.send(persist_upload_job(&publisher_config, &job)));
     done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("publisher unblocked")
-        .expect("publication succeeds after GC");
-    publisher.join().unwrap();
-    assert!(path.is_file());
+        .expect("the publisher waited for the sweep")
+        .expect("publication succeeds beside a sweep");
+    assert!(upload_spool_path(&config, &key).is_file());
 
-    // Reverse order: once publication wins, a later GC snapshots the
-    // intent and pins its deliberately stale payload.
-    let _gc_after_publication = store.acquire_gc_lock().unwrap();
     let stats = store.evict_older_than(24).unwrap();
     assert_eq!(stats.entries_pinned, 1);
     assert!(store.contains(&key));
@@ -15130,6 +15882,7 @@ fn test_build_started_request_serde() {
             namespace: Some("x86_64/hash/release".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         },
         client_epoch: 0,
@@ -16751,6 +17504,15 @@ async fn request_read_refuses_frames_across_both_shutdown_boundaries() {
 }
 
 #[test]
+fn a_shutdown_warns_only_about_uploads_left_in_memory() {
+    assert_eq!(upload_intake_drain_warning(0), None);
+    assert_eq!(
+        upload_intake_drain_warning(1).as_deref(),
+        Some("1 uploads were not queued before shutdown; their entries stay local")
+    );
+}
+
+#[test]
 fn a_shutdown_warns_only_about_hand_offs_left_unstored() {
     assert_eq!(publish_drain_warning(0), None);
     assert_eq!(
@@ -18064,6 +18826,7 @@ mod hash_warmup_tests {
             mtime_ns: 1,
             ctime_ns: 2,
             inode: 3,
+            refs_id: None,
         }
     }
 
@@ -18988,4 +19751,126 @@ mod hash_warmup_tests {
         );
         stop(&daemon);
     }
+}
+
+/// The heartbeat's state write (a temporary file that is fsynced, then
+/// renamed) runs on the blocking pool: on a runtime of one worker, a beat
+/// stuck for 1.5 s must not delay another task's 50 ms timer. Inline, the
+/// stuck beat held the only worker and the timer woke 1.5 s late. A stop
+/// waits for the beat in progress, so the state write cannot land after the
+/// heartbeat has returned.
+#[test]
+fn heartbeat_file_work_never_holds_a_runtime_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let stop = Arc::new(Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (beat_started, beat_finished) = (Arc::clone(&started), Arc::clone(&finished));
+        let heartbeat = tokio::spawn(run_heartbeat(
+            Duration::from_millis(20),
+            Arc::clone(&stop),
+            move || {
+                beat_started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1500));
+                beat_finished.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the heartbeat never beat");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let late = asked.elapsed();
+        stop.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), heartbeat)
+            .await
+            .expect("a stop ends the heartbeat")
+            .expect("the heartbeat does not panic");
+        assert!(
+            late < Duration::from_millis(1000),
+            "a stuck beat held the runtime's only worker: a 50 ms sleep took {late:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            finished.load(Ordering::SeqCst),
+            "the heartbeat returned while a beat's state write was still running"
+        );
+    });
+}
+
+#[test]
+fn packed_prefetch_context_prefers_intent_manifest_key_over_identity_and_env() {
+    let _lock = crate::config::config_path_lock();
+    let _env_key = EnvVarForTest::set(
+        "KACHE_MANIFEST_KEY",
+        std::ffi::OsStr::new("env-manifest-key"),
+    );
+    let intent = kache_core::BuildIntent {
+        crate_names: vec!["serde".into()],
+        namespace: Some("linux/toolchain/release".into()),
+        cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
+        identity_key: Some("id/ignored".into()),
+        manifest_key: Some("  intent-manifest-key  ".into()),
+        lock_path: None,
+    };
+    let context = PackPrefetchContext::from_intent(&intent)
+        .expect("intent with manifest_key should produce a pack context");
+    assert_eq!(context.manifest_key, "intent-manifest-key");
+
+    let blank_manifest_intent = kache_core::BuildIntent {
+        manifest_key: Some("   ".into()),
+        ..intent
+    };
+    let fallback_context = PackPrefetchContext::from_intent(&blank_manifest_intent)
+        .expect("blank manifest_key should fall back to daemon env");
+    assert_eq!(fallback_context.manifest_key, "env-manifest-key");
+}
+
+#[test]
+fn active_session_keeps_identity_key_separate_from_manifest_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let daemon = Daemon::new(config);
+
+    // Read-only callers strip identity_key; manifest_key must not populate plan.identity_key.
+    let readonly_req = BuildStartedRequest {
+        intent: kache_core::BuildIntent {
+            identity_key: None,
+            manifest_key: Some("ci/shared-manifest".into()),
+            ..Default::default()
+        },
+        client_epoch: 0,
+        client_version: None,
+        session_id: "session-readonly".into(),
+    };
+    daemon.ensure_active_session(&readonly_req);
+    {
+        let plan = daemon.active_plan.lock().unwrap();
+        let plan = plan.as_ref().unwrap();
+        assert_eq!(plan.identity_key, None);
+    }
+
+    // Writable callers keep their own workspace identity_key, not the shared manifest_key.
+    let writable_req = BuildStartedRequest {
+        intent: kache_core::BuildIntent {
+            identity_key: Some("id/workspace".into()),
+            manifest_key: Some("ci/shared-manifest".into()),
+            ..Default::default()
+        },
+        client_epoch: 0,
+        client_version: None,
+        session_id: "session-writable".into(),
+    };
+    daemon.ensure_active_session(&writable_req);
+    let plan = daemon.active_plan.lock().unwrap();
+    let plan = plan.as_ref().unwrap();
+    assert_eq!(plan.identity_key.as_deref(), Some("id/workspace"));
 }

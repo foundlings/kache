@@ -41,6 +41,9 @@ pub(crate) fn latest_builds<'a>(sessions: &'a [Session], root: Option<&str>) -> 
 /// What would remove a cause, in one line.
 pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
     match cause {
+        Cause::StoreDeclined(_) => {
+            "`kache explain <crate>` shows why this compile was left out of the cache".to_string()
+        }
         Cause::StoreFailed(_) => {
             "the result could not be written; check free space and run `kache doctor`".to_string()
         }
@@ -66,6 +69,10 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
         Cause::NoHistory => {
             "no earlier compile was retained; later builds can reuse a stored result".to_string()
         }
+        Cause::NewUnit => {
+            "a dependency, feature, profile, version or Cargo command change gives every crate built on it a new unit; later builds of the same unit reuse the result"
+                .to_string()
+        }
         Cause::Unexplained => {
             "`kache config set cache.explain_miss true` records details for future builds; earlier details cannot be reconstructed"
                 .to_string()
@@ -78,7 +85,8 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
 ///
 /// A group says only that something in it differs. The exact input, which
 /// `kache explain <crate>` names, decides the fix: a path into the checkout
-/// that kache did not map wants `KACHE_BASE_DIR`; a C or C++ library a build
+/// that kache has no mapping for wants `KACHE_BASE_DIR`, which adds nothing for
+/// the workspace and target directory kache already maps; a C or C++ library a build
 /// script generated with the checkout's path or a timestamp in it wants prefix
 /// maps and reproducible timestamps; a flag, variable or file that really
 /// differs wants nothing from kache. So the advice leads with that command and
@@ -91,7 +99,7 @@ fn checkout_fix(groups: &[String]) -> String {
         .any(|g| has(g))
     {
         advice.push(
-            "a path into this checkout that kache did not map: set `KACHE_BASE_DIR` to the checkout root"
+            "a path into this checkout but outside the workspace and the target directory, which kache already maps: set `KACHE_BASE_DIR` to the checkout root"
                 .to_string(),
         );
     }
@@ -134,6 +142,7 @@ fn input_words(group: &str) -> &str {
         "env_deps" => "an environment variable it reads changed",
         "env_cfg" => "an environment variable in its build configuration changed",
         "externs" => "a dependency it links against changed",
+        "package_metadata" => "a field of its Cargo.toml changed",
         "link" => "its linker or link inputs changed",
         "remap" => "its path remapping changed",
         "crate" => "its name, edition or crate type changed",
@@ -668,6 +677,7 @@ mod tests {
     #[test]
     fn every_cause_says_what_would_help() {
         let max = 5 << 30;
+        assert!(fix(&Cause::StoreDeclined("x".into()), max).contains("kache explain <crate>"));
         assert!(fix(&Cause::StoreFailed("x".into()), max).contains("kache doctor"));
         assert!(fix(&Cause::LookupRejected("x".into()), max).contains("--verify"));
         assert!(fix(&Cause::Evicted, max).contains("larger than 5.0 GiB"));
@@ -689,6 +699,9 @@ mod tests {
             "its source files changed, an environment variable it reads changed; `kache explain <crate>` names the exact input"
         );
         assert!(fix(&Cause::NoHistory, max).starts_with("no earlier compile was retained"));
+        assert!(fix(&Cause::NewUnit, max).starts_with(
+            "a dependency, feature, profile, version or Cargo command change gives every crate"
+        ));
         let checkout = |groups: &[&str]| {
             fix(
                 &Cause::OtherCheckout {
@@ -709,6 +722,10 @@ mod tests {
         );
         assert!(env.contains("if it is a path into this checkout"), "{env}");
         assert!(env.contains("KACHE_BASE_DIR"), "{env}");
+        assert!(
+            env.contains("outside the workspace and the target directory"),
+            "{env}"
+        );
         assert!(!env.contains("-ffile-prefix-map"), "{env}");
         for group in ["sources", "link"] {
             let text = checkout(&[group]);
@@ -741,6 +758,7 @@ mod tests {
             ("remap", "remapping"),
             ("crate", "edition"),
             ("build_script_inputs", "build script declared"),
+            ("package_metadata", "Cargo.toml"),
         ] {
             assert!(input_words(group).contains(words), "{group}");
         }

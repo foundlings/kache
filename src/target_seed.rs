@@ -37,13 +37,17 @@
 //!   the other checkout keeps the unit out too, and so does an `out/` that
 //!   is not read in full within [`OUT_SCAN_BYTES`] and the deadline. A
 //!   checkout path with `\` separators also counts when written with `/`,
-//!   as CMake writes it on Windows, or with each `\` doubled, and its drive
-//!   letter matches in either case.
+//!   as CMake writes it on Windows, with the mix of both that Cargo records,
+//!   or with each `\` doubled, and its drive letter matches in either case.
+//!   So does a path with a Windows 8.3 name (`CHECKO~1`) for any part of it.
+//!   When Windows does not say which short names the other checkout has, no
+//!   build script's output is copied from it.
 //! - The other checkout must have been built by the same `rustc`: the one
 //!   kache recorded while building into it, else the one Cargo's rustc info
 //!   cache names (Cargo does not write that cache when it cannot fingerprint
-//!   `rustc`). No build may hold either profile's lock while units are
-//!   copied.
+//!   `rustc`). Hold the receiver's profile lock exclusively and the donor's
+//!   profile lock for shared reads. A Cargo build cannot write to either
+//!   profile while units are copied.
 //!
 //! Both of Cargo's layouts are handled (see [`crate::cargo_layout`]). Only
 //! the host `debug` profile is seeded: the probe does not say which profile
@@ -149,8 +153,11 @@ pub(crate) fn configured_output_dir(
     cargo_home: &Path,
     target_env: Option<&std::ffi::OsStr>,
     build_env: Option<&std::ffi::OsStr>,
+    env: &crate::invocation::InvocationEnv,
 ) -> Option<PathBuf> {
-    placement::resolve(cwd, workspace, cargo_home, target_env, build_env)
+    placement::resolve(cwd, workspace, cargo_home, target_env, build_env, |path| {
+        crate::build_intent::expand_build_dir(path, &workspace.join("Cargo.toml"), env)
+    })
 }
 
 fn workspace_root(cwd: &Path) -> Option<&Path> {
@@ -203,6 +210,35 @@ pub(crate) struct Donor {
     pub(crate) workspace_root: PathBuf,
     /// The `rustc -vV` kache recorded building into it, if any.
     pub(crate) rustc: Option<String>,
+    short_names: ShortNames,
+}
+
+/// The 8.3 spellings of a donor's paths, asked for once. `None` inside when
+/// Windows does not say.
+type ShortNames = std::sync::OnceLock<Option<Vec<String>>>;
+
+impl Donor {
+    pub(crate) fn new(target_dir: PathBuf, workspace_root: PathBuf, rustc: Option<String>) -> Self {
+        Donor {
+            target_dir,
+            workspace_root,
+            rustc,
+            short_names: ShortNames::new(),
+        }
+    }
+
+    fn short_names(&self) -> Option<&[String]> {
+        self.short_names
+            .get_or_init(|| {
+                let short = crate::path_normalizer::short_spellings;
+                let mut names = short(&self.target_dir)?;
+                names.extend(short(&self.workspace_root)?);
+                names.sort();
+                names.dedup();
+                Some(names)
+            })
+            .as_deref()
+    }
 }
 
 /// Which of Cargo's layouts a profile directory uses.
@@ -300,14 +336,23 @@ fn names_the_donor(profile: &Path, layout: Layout, unit: &Unit, donor: &Donor) -
         return false;
     };
     let output = String::from_utf8_lossy(&output);
-    let out_dir = std::fs::read_to_string(run.join("root-output")).unwrap_or_default();
-    let rest = match out_dir.trim() {
+    let out_dir = recorded_out_dir(&run);
+    let rest = match out_dir.as_str() {
         "" => output.into_owned(),
         out_dir => output.replace(out_dir, ""),
     };
-    donor_needles(donor)
-        .iter()
-        .any(|needle| contains_path(rest.as_bytes(), needle))
+    donor_needles(donor, &out_dir).is_none_or(|needles| {
+        needles
+            .iter()
+            .any(|needle| contains_path(rest.as_bytes(), needle))
+    })
+}
+
+/// The `OUT_DIR` Cargo recorded beside a build script's output in `run`, or
+/// nothing when it left none.
+fn recorded_out_dir(run: &Path) -> String {
+    let recorded = std::fs::read_to_string(run.join("root-output")).unwrap_or_default();
+    recorded.trim().to_owned()
 }
 
 /// Whether a file under the build script's `out/` names the donor, or the
@@ -328,21 +373,28 @@ fn out_dir_names_the_donor(
     donor: &Donor,
     deadline: Instant,
 ) -> bool {
-    let stdout = match layout {
-        Layout::PerUnit => profile
-            .join("build")
-            .join(&unit.package)
-            .join(&unit.hash)
-            .join("run/stdout"),
-        Layout::Shared => profile
-            .join("build")
-            .join(format!("{}-{}", unit.package, unit.hash))
-            .join("output"),
+    let (run, stdout) = match layout {
+        Layout::PerUnit => (
+            profile
+                .join("build")
+                .join(&unit.package)
+                .join(&unit.hash)
+                .join("run"),
+            "stdout",
+        ),
+        Layout::Shared => (
+            profile
+                .join("build")
+                .join(format!("{}-{}", unit.package, unit.hash)),
+            "output",
+        ),
     };
-    if !stdout.is_file() {
+    if !run.join(stdout).is_file() {
         return false;
     }
-    let needles = donor_needles(donor);
+    let Some(needles) = donor_needles(donor, &recorded_out_dir(&run)) else {
+        return true;
+    };
     OutScan::new(&needles, deadline).keeps_out(&build_script_out_dir(profile, layout, unit))
 }
 
@@ -365,9 +417,11 @@ fn build_script_out_dir(profile: &Path, layout: Layout, unit: &Unit) -> PathBuf 
 /// The donor's directories as a file may spell them: as the platform does
 /// and, for a path with `\` separators, with `/` instead, as CMake writes
 /// `C:/Users/me/ws/target` on Windows, and with each `\` doubled, as JSON,
-/// `{:?}` and string literals write it.
-fn donor_needles(donor: &Donor) -> Vec<String> {
-    let mut needles = Vec::new();
+/// `{:?}` and string literals write it. `out_dir`, a path in the donor that
+/// Cargo recorded, adds the spelling Cargo gives it, which can mix `/` and
+/// `\`. The donor's 8.3 spellings come first; `None` when they are not known.
+fn donor_needles(donor: &Donor, out_dir: &str) -> Option<Vec<String>> {
+    let mut needles = donor.short_names()?.to_vec();
     for path in [&donor.target_dir, &donor.workspace_root] {
         let native = path.to_string_lossy().into_owned();
         if native.is_empty() {
@@ -376,10 +430,17 @@ fn donor_needles(donor: &Donor) -> Vec<String> {
         if native.contains('\\') {
             needles.push(native.replace('\\', "/"));
             needles.push(native.replace('\\', r"\\"));
+            if let Some(spelled) = kache_store::link::windows_path_spelling(out_dir, &native)
+                && spelled != native
+                && !needles.iter().any(|needle| needle == spelled)
+            {
+                needles.push(spelled.to_owned());
+                needles.push(spelled.replace('\\', r"\\"));
+            }
         }
         needles.push(native);
     }
-    needles
+    Some(needles)
 }
 
 /// Whether `text` holds `path`, with a leading drive letter in either case:
@@ -809,7 +870,7 @@ pub(crate) fn seed(
         let Some(layout) = layout(&from) else {
             continue;
         };
-        let Some(_theirs) = try_lock(&from.join(".cargo-lock")) else {
+        let Some(_theirs) = try_read_lock(&from.join(".cargo-lock")) else {
             continue;
         };
         let deps = match layout {
@@ -971,16 +1032,27 @@ impl Drop for Held {
     }
 }
 
-/// Lock `path` exclusively without waiting, creating it if needed. `None`
-/// when another process holds it or it cannot be opened.
-fn try_lock(path: &Path) -> Option<Held> {
-    let file = std::fs::OpenOptions::new()
+fn open_lock_file(path: &Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(path)
-        .ok()?;
+        .ok()
+}
+
+/// Lock the receiver exclusively without waiting.
+fn try_lock(path: &Path) -> Option<Held> {
+    let file = open_lock_file(path)?;
     file.try_lock().ok()?;
+    Some(Held(file))
+}
+
+/// Keep Cargo writers out while allowing other receivers to use the donor.
+fn try_read_lock(path: &Path) -> Option<Held> {
+    let file = open_lock_file(path)?;
+    file.try_lock_shared().ok()?;
     Some(Held(file))
 }
 
@@ -1020,53 +1092,97 @@ fn asks_for_seed(enabled: bool, args: &[String]) -> bool {
     enabled && is_target_info_probe(args)
 }
 
-/// The wrapper's side: when `args` is the probe for a target directory Cargo
-/// has not built, ask the daemon to seed it and wait for the answer.
-///
-/// See [`asks_for_seed`] for which invocations qualify.
-pub(crate) fn before_probe_for(
+fn probe_seed(
     config: &crate::config::Config,
     args: &[String],
     env: &crate::invocation::InvocationEnv,
-) {
+) -> Option<(NewTarget, String)> {
     if !asks_for_seed(config.seed_new_targets, args) {
-        return;
+        return None;
     }
-    let Some(cwd) = env.cwd() else {
-        return;
-    };
-    let Some(workspace) = workspace_root(cwd) else {
-        return;
-    };
+    let cwd = env.cwd()?;
+    let workspace = workspace_root(cwd)?;
     let target_env = placement::override_target(env)
         .or_else(|| env.var_os("CARGO_TARGET_DIR"))
         .or_else(|| env.var_os("CARGO_BUILD_TARGET_DIR"));
     let build_env = placement::override_build(env).or_else(|| env.var_os("CARGO_BUILD_BUILD_DIR"));
-    let Some(cargo_home) = env
+    let cargo_home = env
         .var_os("CARGO_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| env.home_dir().map(|home| home.join(".cargo")))
-        .and_then(|path| env.resolve(&path))
-    else {
-        return;
-    };
-    let Some(directory) = placement::resolve(
+        .and_then(|path| env.resolve(&path))?;
+    let directory = configured_output_dir(
         cwd,
         workspace,
         &cargo_home,
         target_env.as_deref(),
         build_env.as_deref(),
-    ) else {
-        return;
+        env,
+    )?;
+    let target = new_target(cwd, Some(directory.as_os_str()), false)?;
+    let version = rustc_version_for(args.first().map(String::as_str), env)?;
+    Some((target, version))
+}
+
+// Keep unusual probes, including response files and redirected --print
+// outputs, ordered after seeding. Cargo's ordinary stdin probe only prints.
+fn prints_only(args: &[String]) -> bool {
+    let mut args = args.iter().skip(1).map(String::as_str);
+    if args.next() != Some("-") {
+        return false;
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "--crate-name" if args.next() == Some("___") => {}
+            "--crate-type"
+                if args.next().is_some_and(|ty| {
+                    matches!(
+                        ty,
+                        "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                    )
+                }) => {}
+            "--print=file-names"
+            | "--print=sysroot"
+            | "--print=split-debuginfo"
+            | "--print=crate-name"
+            | "--print=cfg"
+            | "-Wwarnings" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn run_seeded_probe<T>(args: &[String], seed: impl Fn() + Sync, probe: impl FnOnce() -> T) -> T {
+    if !prints_only(args) {
+        seed();
+        return probe();
+    }
+    std::thread::scope(|scope| {
+        if std::thread::Builder::new()
+            .spawn_scoped(scope, &seed)
+            .is_err()
+        {
+            seed();
+        }
+        probe()
+    })
+}
+
+/// Cargo may examine fingerprints immediately on exit, even when the
+/// compiler finishes before the daemon. Join the seed on every return path.
+pub(crate) fn with_probe_seed<T>(
+    config: &crate::config::Config,
+    args: &[String],
+    env: &mut crate::invocation::InvocationEnv,
+    probe: impl FnOnce(&mut crate::invocation::InvocationEnv) -> T,
+) -> T {
+    let Some((target, version)) = probe_seed(config, args, env) else {
+        return probe(env);
     };
-    let Some(target) = new_target(cwd, Some(directory.as_os_str()), false) else {
-        return;
-    };
-    let Some(version) = rustc_version_for(args.first().map(String::as_str), env) else {
-        return;
-    };
-    crate::daemon::send_seed_target(config, &target, &version);
+    let seed = || crate::daemon::send_seed_target(config, &target, &version);
+    run_seeded_probe(args, seed, || probe(env))
 }
 
 /// `rustc -vV` from the compiler Cargo is probing.
@@ -1190,10 +1306,18 @@ source = "git+https://example.com/gitdep#abc"
                 }
             }
         }
+        Donor::new(target_dir, workspace_root, None)
+    }
+
+    /// `donor` moved to paths that exist only as text, so that Windows is
+    /// not asked for their 8.3 names.
+    fn on_paper(donor: &Donor, target: &str, workspace: &str, short: Option<&[&str]>) -> Donor {
+        let names = short.map(|names| names.iter().map(|name| name.to_string()).collect());
         Donor {
-            target_dir,
-            workspace_root,
-            rustc: None,
+            target_dir: target.into(),
+            workspace_root: workspace.into(),
+            rustc: donor.rustc.clone(),
+            short_names: names.into(),
         }
     }
 
@@ -1262,6 +1386,71 @@ source = "git+https://example.com/gitdep#abc"
             .map(|unit| (unit.package, unit.hash))
             .collect();
         assert_eq!(found, [("dep".to_string(), HASH.to_string())]);
+    }
+
+    #[test]
+    fn overlap_is_limited_to_stdout_only_cargo_probes() {
+        let probe = "rustc - --crate-name ___ --print=file-names --crate-type bin \
+                     --crate-type rlib --crate-type dylib --crate-type cdylib \
+                     --crate-type staticlib --crate-type proc-macro --print=sysroot \
+                     --print=split-debuginfo --print=crate-name --print=cfg -Wwarnings";
+        assert!(prints_only(&args(probe)));
+        for extra in [
+            "--print=cfg=out",
+            "--emit=link",
+            "@file",
+            "input.rs",
+            "--out-dir target",
+        ] {
+            assert!(!prints_only(&args(&format!("{probe} {extra}"))));
+        }
+        assert!(!prints_only(&args(
+            "rustc input.rs --crate-name ___ --print=file-names"
+        )));
+    }
+
+    #[test]
+    fn redirected_probe_runs_after_seeding_on_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let seeded = std::sync::atomic::AtomicBool::new(false);
+        let result = run_seeded_probe(
+            &args("rustc - --crate-name ___ --print=file-names --print=cfg=out"),
+            || {
+                assert_eq!(std::thread::current().id(), caller);
+                seeded.store(true, Ordering::SeqCst);
+            },
+            || {
+                assert!(seeded.load(Ordering::SeqCst));
+                42
+            },
+        );
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn a_failing_probe_still_waits_for_the_seed() {
+        let (ready, started) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let result = run_seeded_probe(
+            &args("rustc - --crate-name ___ --print=file-names --crate-type bin"),
+            || {
+                ready.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                finished.store(true, Ordering::SeqCst);
+            },
+            || {
+                started.recv_timeout(Duration::from_secs(5)).unwrap();
+                release.send(()).unwrap();
+                Err::<(), _>(7)
+            },
+        );
+        assert_eq!(result, Err(7));
+        assert!(finished.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1920,11 +2109,7 @@ source = "git+https://example.com/gitdep#abc"
         drop(held);
         // The target itself, and a donor with no units, give nothing.
         let other = checkout(dir.path(), "c");
-        let own = Donor {
-            target_dir: other.target_dir.clone(),
-            workspace_root: other.workspace_root.clone(),
-            rustc: None,
-        };
+        let own = Donor::new(other.target_dir.clone(), other.workspace_root.clone(), None);
         let empty = donor(dir.path(), "empty", Layout::Shared);
         std::fs::remove_dir_all(empty.target_dir.join(PROFILE)).unwrap();
         std::fs::create_dir_all(empty.target_dir.join(PROFILE)).unwrap();
@@ -2215,6 +2400,7 @@ source = "git+https://example.com/gitdep#abc"
                             cache_dir: cache.path(),
                             excluded: &[],
                             outside: &outside,
+                            scoped_value: &|_, _| None,
                             max_entries: 100,
                         },
                     )
@@ -2233,11 +2419,11 @@ source = "git+https://example.com/gitdep#abc"
                     "{layout:?}: generated input changed"
                 );
                 write(&out.join("generated.rs"), "pub const VALUE: u8 = 1;\n");
-                donor = Donor {
-                    target_dir: current.target_dir,
-                    workspace_root: current.workspace_root,
-                    rustc: Some(VERSION.into()),
-                };
+                donor = Donor::new(
+                    current.target_dir,
+                    current.workspace_root,
+                    Some(VERSION.into()),
+                );
             }
         }
     }
@@ -2595,9 +2781,7 @@ source = "git+https://example.com/gitdep#abc"
             write_script_stdout(&from, layout, "cargo:rustc-cfg=x\n");
             let cache = cmake_cache(&from, layout);
 
-            let mut named = donor.clone();
-            named.target_dir = PathBuf::from("/needle-target");
-            named.workspace_root = PathBuf::from("/needle-workspace");
+            let named = on_paper(&donor, "/needle-target", "/needle-workspace", Some(&[]));
             write(&cache, "see /needle-workspace/src\n");
             assert!(
                 out_dir_names_the_donor(&from, layout, &dep, &named, later()),
@@ -2677,13 +2861,11 @@ source = "git+https://example.com/gitdep#abc"
 
     #[test]
     fn a_donor_path_with_backslashes_is_also_searched_with_slashes_and_doubled() {
-        let needles = |target: &str, workspace: &str| {
-            donor_needles(&Donor {
-                target_dir: PathBuf::from(target),
-                workspace_root: PathBuf::from(workspace),
-                rustc: None,
-            })
+        let spelled = |target: &str, workspace: &str, out_dir: &str| {
+            let blank = Donor::new(PathBuf::new(), PathBuf::new(), None);
+            donor_needles(&on_paper(&blank, target, workspace, Some(&[])), out_dir).unwrap()
         };
+        let needles = |target: &str, workspace: &str| spelled(target, workspace, "");
         assert_eq!(
             needles(r"C:\Users\me\ws-a\target", r"C:\Users\me\ws-a"),
             [
@@ -2697,6 +2879,24 @@ source = "git+https://example.com/gitdep#abc"
         );
         assert_eq!(needles("/ws-a/target", "/ws-a"), ["/ws-a/target", "/ws-a"]);
         assert!(needles("", "").is_empty());
+        assert_eq!(
+            spelled(r"D:\b\2e\774", "", r"D:/b/2e\774\debug\build\dep\out"),
+            [
+                "D:/b/2e/774",
+                r"D:\\b\\2e\\774",
+                r"D:/b/2e\774",
+                r"D:/b/2e\\774",
+                r"D:\b\2e\774",
+            ],
+            "Cargo's own mix of separators"
+        );
+        for uniform in [r"D:\b\2e\774\debug", "D:/b/2e/774/debug", r"D:\other"] {
+            assert_eq!(
+                spelled(r"D:\b\2e\774", "", uniform),
+                needles(r"D:\b\2e\774", ""),
+                "{uniform} adds nothing"
+            );
+        }
     }
 
     /// CMake on Windows writes the build directory into `CMakeCache.txt` as
@@ -2711,9 +2911,7 @@ source = "git+https://example.com/gitdep#abc"
             let donor = donor(dir.path(), "a", layout);
             let from = donor.target_dir.join(PROFILE);
             let dep = unit("dep", HASH);
-            let mut windows = donor.clone();
-            windows.target_dir = PathBuf::from(r"D:\target\ws-a");
-            windows.workspace_root = PathBuf::from(r"C:\Users\me\ws-a");
+            let windows = on_paper(&donor, r"D:\target\ws-a", r"C:\Users\me\ws-a", Some(&[]));
             let stdout = script_stdout(&from, layout);
             let cache = cmake_cache(&from, layout);
 
@@ -2783,6 +2981,96 @@ source = "git+https://example.com/gitdep#abc"
                 r#"cargo:warning=using "c:\\Users\\me\\ws-a\\vendor""#,
             );
             assert!(names_the_donor(&from, layout, &dep, &windows), "{layout:?}");
+
+            // Cargo's recorded `OUT_DIR` shows how it spells the target.
+            let mixed = r"D:/target\ws-a\debug\build\other\out";
+            write(&stdout, &format!("cargo:include={mixed}\n"));
+            write(&cache, &format!("OTHER_DIR:PATH={mixed}\n"));
+            let own = r"D:/target\ws-a\debug\build\dep\out";
+            for (recorded, named) in [("", false), (own, true)] {
+                write(&stdout.with_file_name("root-output"), recorded);
+                assert_eq!(
+                    names_the_donor(&from, layout, &dep, &windows),
+                    named,
+                    "{layout:?}: {recorded}"
+                );
+                assert_eq!(
+                    out_dir_names_the_donor(&from, layout, &dep, &windows, later()),
+                    named,
+                    "{layout:?}: {recorded}"
+                );
+            }
+        }
+    }
+
+    /// aws-lc-sys prints its `OUT_DIR` as `GetShortPathNameW` spells it. The
+    /// names are given here, so this runs on every platform.
+    #[test]
+    fn a_donor_named_by_an_8_3_path_is_not_seeded() {
+        for layout in [Layout::PerUnit, Layout::Shared] {
+            let dir = tempfile::tempdir().unwrap();
+            let donor = donor(dir.path(), "a", layout);
+            let from = donor.target_dir.join(PROFILE);
+            let dep = unit("dep", HASH);
+            let windows = |short| {
+                on_paper(
+                    &donor,
+                    r"C:\long parent\checkout-first\target",
+                    r"C:\long parent\checkout-first",
+                    short,
+                )
+            };
+            let known = windows(Some(&["CHECKO~1", "LONGPA~1"]));
+            let unknown = windows(None);
+            let stdout = script_stdout(&from, layout);
+            let cache = cmake_cache(&from, layout);
+            let seen = |donor: &Donor| {
+                (
+                    names_the_donor(&from, layout, &dep, donor),
+                    out_dir_names_the_donor(&from, layout, &dep, donor, later()),
+                )
+            };
+
+            write_script_stdout(&from, layout, "cargo:rustc-cfg=x\n");
+            write(&cache, "CMAKE_HOME_DIRECTORY:INTERNAL=C:/other/CHECKO~2\n");
+            assert_eq!(seen(&known), (false, false), "{layout:?}");
+            assert_eq!(seen(&unknown), (true, true), "{layout:?}");
+
+            for path in [
+                r"C:\LONGPA~1\CHECKO~1\target\debug\build\dep\out\include",
+                "C:/long parent/CHECKO~1/target/debug/build/dep/out/include",
+                r"C:\\LONGPA~1\\checkout-first\\target\\debug",
+            ] {
+                write(&stdout, &format!("cargo:include={path}\n"));
+                write(&cache, &format!("DIR:PATH={path}\n"));
+                assert_eq!(seen(&known), (true, true), "{layout:?}: {path}");
+            }
+
+            // A compiler unit has no script output that could name a path.
+            std::fs::remove_file(&stdout).unwrap();
+            assert_eq!(seen(&unknown), (false, false), "{layout:?}");
+        }
+    }
+
+    /// The real 8.3 name of a donor, where the volume has them.
+    #[cfg(windows)]
+    #[test]
+    fn a_donor_named_by_its_own_short_path_is_not_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        for layout in [Layout::PerUnit, Layout::Shared] {
+            let donor = donor(dir.path(), &format!("checkout-long-{layout:?}"), layout);
+            let from = donor.target_dir.join(PROFILE);
+            let short = donor.short_names().unwrap();
+            let Some(name) = short.iter().find(|name| name.starts_with("CHECKO~")) else {
+                eprintln!("skipped: this volume has no 8.3 names");
+                return;
+            };
+            write_script_stdout(
+                &from,
+                layout,
+                &format!("cargo:include=C:\\x\\{name}\\target\n"),
+            );
+            assert!(names_the_donor(&from, layout, &unit("dep", HASH), &donor));
         }
     }
 
@@ -3301,6 +3589,34 @@ source = "git+https://example.com/gitdep#abc"
         assert!(try_lock(&path).is_some(), "the lock was not released");
         drop(duplicate);
         assert!(try_lock(&dir.path().join("missing/.cargo-lock")).is_none());
+    }
+
+    #[test]
+    fn seeding_can_share_the_donor_lock_but_cannot_race_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let donor = donor(dir.path(), "donor", Layout::PerUnit);
+        let receiver = checkout(dir.path(), "receiver");
+        let path = donor.target_dir.join(PROFILE).join(".cargo-lock");
+        let cache = no_runs();
+        let copy_from_donor = || {
+            seed(
+                &receiver,
+                VERSION,
+                std::slice::from_ref(&donor),
+                cache.path(),
+                later(),
+            )
+        };
+
+        let writer = try_lock(&path).unwrap();
+        assert_eq!(copy_from_donor(), Seeded::default());
+        drop(writer);
+
+        let reader = try_read_lock(&path).unwrap();
+        assert_eq!(copy_from_donor().units, 1);
+        assert!(try_lock(&path).is_none());
+        drop(reader);
+        assert!(try_lock(&path).is_some());
     }
 
     #[test]

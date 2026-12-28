@@ -96,7 +96,7 @@ pub(crate) struct Tally {
 /// share, or a chronic-miss count may be built from.
 fn is_lookup(event: &BuildEvent) -> bool {
     matches!(
-        event.result,
+        crate::events::cache_outcome(event),
         EventResult::LocalHit
             | EventResult::PrefetchHit
             | EventResult::RemoteHit
@@ -106,23 +106,30 @@ fn is_lookup(event: &BuildEvent) -> bool {
 }
 
 fn is_miss(event: &BuildEvent) -> bool {
-    matches!(event.result, EventResult::Miss | EventResult::Dup)
+    matches!(
+        crate::events::cache_outcome(event),
+        EventResult::Miss | EventResult::Dup
+    )
 }
 
 impl Tally {
     pub(crate) fn add(&mut self, event: &BuildEvent) {
-        match event.result {
+        match crate::events::cache_outcome(event) {
             EventResult::LocalHit | EventResult::PrefetchHit | EventResult::RemoteHit => {
                 self.hits = self.hits.saturating_add(1);
                 self.saved_ms = self.saved_ms.saturating_add(event.compile_time_ms);
             }
             EventResult::Miss => {
                 self.misses = self.misses.saturating_add(1);
-                self.miss_ms = self.miss_ms.saturating_add(event.compile_time_ms);
+                self.miss_ms = self
+                    .miss_ms
+                    .saturating_add(crate::events::miss_compile_ms(event));
             }
             EventResult::Dup => {
                 self.dups = self.dups.saturating_add(1);
-                self.miss_ms = self.miss_ms.saturating_add(event.compile_time_ms);
+                self.miss_ms = self
+                    .miss_ms
+                    .saturating_add(crate::events::miss_compile_ms(event));
             }
             EventResult::Passthrough if is_probe(event) => {
                 self.probes = self.probes.saturating_add(1);
@@ -379,6 +386,8 @@ pub(crate) enum Cause {
     /// `Store::put` failed after the compile (kunobi-ninja/kache#629). The
     /// output was built and not cached.
     StoreFailed(String),
+    /// The compile finished but its output was ineligible for storage.
+    StoreDeclined(String),
     /// An entry for this exact key existed but could not serve the
     /// invocation (kunobi-ninja/kache#655).
     LookupRejected(String),
@@ -404,6 +413,11 @@ pub(crate) enum Cause {
     /// No earlier compile of this crate in this build tree is in the loaded
     /// history. A cold cache or the `--since` cutoff; the events cannot tell.
     NoHistory,
+    /// The crate compiled in this build tree before, but never as this Cargo
+    /// unit. Cargo gives a crate a new unit (`-C extra-filename`) when its
+    /// dependencies, features, profile or target change, and every crate
+    /// built on it gets one too, so there is no earlier compile to diff.
+    NewUnit,
     /// Earlier compiles exist but the wrapper recorded nothing that
     /// explains the change. Recording is off, the event predates it, or the
     /// root is unknown.
@@ -414,6 +428,7 @@ impl Cause {
     /// One line a reader can act on.
     pub(crate) fn describe(&self) -> String {
         match self {
+            Cause::StoreDeclined(reason) => format!("store declined: {reason}"),
             Cause::StoreFailed(reason) => format!("compiled but not cached: {reason}"),
             Cause::LookupRejected(reason) => format!("entry rejected at lookup: {reason}"),
             Cause::Evicted => {
@@ -436,6 +451,9 @@ impl Cause {
                 groups.join(", ")
             ),
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
+            Cause::NewUnit => {
+                "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
+            }
             Cause::Unexplained => "miss details were not recorded".to_string(),
         }
     }
@@ -556,8 +574,9 @@ pub(crate) fn analyze_session(
             )
         });
         group.count += 1;
-        group.compile_ms = group.compile_ms.saturating_add(event.compile_time_ms);
-        add_crate_cost(crates, &event.crate_name, event.compile_time_ms);
+        let compile_ms = crate::events::miss_compile_ms(event);
+        group.compile_ms = group.compile_ms.saturating_add(compile_ms);
+        add_crate_cost(crates, &event.crate_name, compile_ms);
     }
     let mut causes: Vec<CauseGroup> = groups
         .into_values()
@@ -648,7 +667,9 @@ pub(crate) fn sort_costliest_first(causes: &mut [CauseGroup]) {
 fn costliest_miss<'a>(misses: impl Iterator<Item = &'a BuildEvent>) -> Option<String> {
     let mut costliest: Option<&BuildEvent> = None;
     for miss in misses {
-        if costliest.is_none_or(|best| miss.compile_time_ms > best.compile_time_ms) {
+        if costliest.is_none_or(|best| {
+            crate::events::miss_compile_ms(miss) > crate::events::miss_compile_ms(best)
+        }) {
             costliest = Some(miss);
         }
     }
@@ -671,13 +692,15 @@ pub(crate) fn passthrough_parts(reason: &str) -> (&str, &str) {
 /// A passthrough reason in one line: `kind: detail`, or plain words for a
 /// reason that has no kind.
 pub(crate) fn passthrough_words(reason: &str) -> String {
-    let (kind, detail) = passthrough_parts(reason);
-    let detail = known_bug(reason).map_or(detail, |bug| bug.current_words);
-    if kind.is_empty() {
-        crate::report::uncached_reason_words(detail)
-    } else {
-        format!("{kind}: {detail}")
+    if let Some(bug) = known_bug(reason) {
+        let (kind, _) = passthrough_parts(reason);
+        return if kind.is_empty() {
+            bug.current_words.to_string()
+        } else {
+            format!("{kind}: {}", bug.current_words)
+        };
     }
+    crate::report::uncached_reason_words(reason)
 }
 
 struct KnownBug {
@@ -742,13 +765,24 @@ struct History<'a> {
     first_compile: HashMap<(&'a str, &'a str), usize>,
     /// First event that stored or served each cache key.
     first_stored: HashMap<&'a str, usize>,
+    /// For each event, the last earlier event of the same Cargo unit in the
+    /// same build tree. `None` when the event carries no unit id.
+    previous_unit: Vec<Option<usize>>,
 }
 
 impl<'a> History<'a> {
     fn of(events: &'a [BuildEvent]) -> Self {
         let mut first_compile = HashMap::new();
         let mut first_stored = HashMap::new();
+        let mut last_unit = HashMap::new();
+        let mut previous_unit = Vec::with_capacity(events.len());
         for (index, event) in events.iter().enumerate() {
+            let unit = (!event.unit_id.is_empty()).then_some((
+                event.root.as_str(),
+                event.crate_name.as_str(),
+                event.unit_id.as_str(),
+            ));
+            previous_unit.push(unit.and_then(|unit| last_unit.insert(unit, index)));
             let compiled = is_lookup(event)
                 || (matches!(event.result, EventResult::Passthrough) && !is_probe(event));
             if compiled && !event.root.is_empty() {
@@ -765,6 +799,7 @@ impl<'a> History<'a> {
         Self {
             first_compile,
             first_stored,
+            previous_unit,
         }
     }
 
@@ -790,6 +825,9 @@ fn stored_or_served(event: &BuildEvent) -> bool {
 
 fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     let event = &events[index];
+    if event.result == EventResult::Skipped {
+        return Cause::StoreDeclined(event.skip_reason.clone());
+    }
     if !event.store_error.is_empty() {
         return Cause::StoreFailed(event.store_error.clone());
     }
@@ -832,6 +870,12 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         groups.dedup();
         return Cause::OwnInputs(groups);
     }
+    // The wrapper diffs only against the unit's last hit. A unit that missed
+    // last time too is diffed here against that compile's recorded groups.
+    let previous_unit = history.previous_unit[index];
+    if let Some(groups) = previous_unit.and_then(|before| changed_groups(&events[before], event)) {
+        return Cause::OwnInputs(groups);
+    }
     // The first compile in a new worktree has no same-tree diff; another build
     // tree of the same unit can still name the inputs that differ.
     if let Some(checkout) = miss_chain::compare_checkout(events, index)
@@ -851,11 +895,29 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         .first_compile
         .get(&(event.root.as_str(), event.crate_name.as_str()))
         .is_some_and(|&first| first < index);
-    if seen_before {
+    if !seen_before {
+        Cause::NoHistory
+    } else if event.unit_id.is_empty() || previous_unit.is_some() {
         Cause::Unexplained
     } else {
-        Cause::NoHistory
+        Cause::NewUnit
     }
+}
+
+/// The key groups whose digests differ between two compiles of one unit,
+/// sorted, or `None` when every recorded group matches or either compile
+/// recorded none.
+fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> {
+    if before.key_fields.is_empty() || now.key_fields.is_empty() {
+        return None;
+    }
+    let groups: std::collections::BTreeSet<&String> = before
+        .key_fields
+        .keys()
+        .chain(now.key_fields.keys())
+        .filter(|group| before.key_fields.get(*group) != now.key_fields.get(*group))
+        .collect();
+    (!groups.is_empty()).then(|| groups.into_iter().cloned().collect())
 }
 
 /// Misses in `indices` whose cause is [`Cause::Unexplained`].
@@ -1219,6 +1281,37 @@ mod tests {
     }
 
     #[test]
+    fn session_rates_and_causes_include_a_declined_store() {
+        let mut declined = event("a", EventResult::Skipped, 0, "/w", "s");
+        declined.cache_key = "key".into();
+        declined.skip_reason = "admission-threshold".into();
+        declined.elapsed_ms = 700;
+        declined.compile_time_ms = 0;
+        let mut keyless = declined.clone();
+        keyless.cache_key.clear();
+        let events = [
+            declined,
+            keyless,
+            event("b", EventResult::LocalHit, 1, "/w", "s"),
+        ];
+        let sessions = group(&events, gap());
+        let session = &sessions[0];
+        assert_eq!(session.tally.hit_rate(), Some(50.0));
+        assert_eq!(session.tally.miss_ms, 700);
+        assert_eq!(session.tally.lookup_elapsed_ms, 800);
+        assert_eq!(session.tally.skipped, 1);
+        let analysis = analyze_session(&events, session, &sessions);
+        assert_eq!(analysis.misses_total, 1);
+        assert_eq!(analysis.causes[0].compile_ms, 700);
+        assert_eq!(
+            analysis.causes[0].cause.describe(),
+            "store declined: admission-threshold"
+        );
+        assert!(!analysis.causes[0].cause.is_failure());
+        assert!(!stored_or_served(&events[0]));
+    }
+
+    #[test]
     fn tally_separates_probes_rates_only_lookups_and_saturates() {
         let mut t = Tally::default();
         let mut probe = event("rustc", EventResult::Passthrough, 0, "/w", "s");
@@ -1467,6 +1560,93 @@ mod tests {
             Cause::NoHistory.describe(),
             "no earlier compile in the loaded history"
         );
+    }
+
+    /// A unit with no earlier hit is diffed against its last compile, even a
+    /// miss, and a crate that compiled before under another Cargo unit gets
+    /// its own cause. Neither reads as details that were not recorded.
+    #[test]
+    fn misses_without_an_earlier_hit_are_explained_from_the_unit_history() {
+        let unit = |e: BuildEvent, unit: &str, sources: &str| {
+            let mut e = with_fields(e, &[("args", "a1"), ("sources", sources)]);
+            e.unit_id = unit.to_string();
+            e
+        };
+        let events = vec![
+            unit(
+                event("edited", EventResult::Miss, 0, "/w", "before"),
+                "u1",
+                "s1",
+            ),
+            unit(
+                event("rewired", EventResult::Miss, 0, "/w", "before"),
+                "u2",
+                "s1",
+            ),
+            unit(
+                event("again", EventResult::Miss, 0, "/w", "before"),
+                "u3",
+                "s1",
+            ),
+            // Only its sources changed, and the last compile of its unit missed.
+            unit(
+                event("edited", EventResult::Miss, 100, "/w", "now"),
+                "u1",
+                "s2",
+            ),
+            // A dependency changed, so Cargo gave it a new unit.
+            unit(
+                event("rewired", EventResult::Miss, 100, "/w", "now"),
+                "u9",
+                "s1",
+            ),
+            // The same unit with the same recorded groups: nothing to name.
+            unit(
+                event("again", EventResult::Dup, 100, "/w", "now"),
+                "u3",
+                "s1",
+            ),
+        ];
+        let analysis = analyze_one(&events);
+        let cause = |name: &str| -> Cause {
+            analysis
+                .causes
+                .iter()
+                .find(|g| g.examples.iter().any(|e| e == name))
+                .map(|g| g.cause.clone())
+                .unwrap()
+        };
+        assert_eq!(cause("edited"), Cause::OwnInputs(vec!["sources".into()]));
+        assert_eq!(cause("rewired"), Cause::NewUnit);
+        assert_eq!(cause("again"), Cause::Unexplained);
+        let now: Vec<usize> = (3..events.len()).collect();
+        assert_eq!(unexplained_misses(&events, &now), 1);
+        assert_eq!(
+            Cause::NewUnit.describe(),
+            "first compile of this Cargo unit: dependencies, features, profile, version or command differ"
+        );
+    }
+
+    /// Groups that only one of two compiles recorded count as changed.
+    #[test]
+    fn changed_groups_cover_groups_on_either_side() {
+        let before = with_fields(
+            event("c", EventResult::Miss, 0, "/w", "a"),
+            &[("args", "1"), ("link", "1")],
+        );
+        let now = with_fields(
+            event("c", EventResult::Miss, 1, "/w", "b"),
+            &[("args", "1"), ("sources", "1")],
+        );
+        assert_eq!(
+            changed_groups(&before, &now),
+            Some(vec!["link".to_string(), "sources".to_string()])
+        );
+        assert_eq!(changed_groups(&before, &before), None);
+        // `explain_miss` was off for one of them: nothing to compare.
+        let unrecorded = event("c", EventResult::Miss, 0, "/w", "a");
+        assert_eq!(changed_groups(&unrecorded, &now), None);
+        assert_eq!(changed_groups(&before, &unrecorded), None);
     }
 
     fn with_externs(mut e: BuildEvent, externs: &[(&str, &str)]) -> BuildEvent {

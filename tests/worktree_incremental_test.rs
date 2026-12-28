@@ -1,4 +1,4 @@
-//! Real Cargo/rustc coverage for the explicit worktree seed experiment.
+//! Real Cargo/rustc coverage for worktree incremental seeding.
 #![cfg(unix)]
 
 use std::{fs, path::Path, process::Output};
@@ -26,10 +26,11 @@ fn build(root: &Path, donor: Option<&Path>, extra_flags: &str) -> serde_json::Va
         .args(["build", "--offline", "--quiet"])
         .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_kache"))
         .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", root.join("target"))
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_PRESERVE_INCREMENTAL", "0")
         .env("KACHE_INCREMENTAL_CRATES", "worktree_probe")
-        .env("KACHE_UNSTABLE", "true")
+        .env_remove("KACHE_UNSTABLE")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
         // Only this test's compiler children opt into unstable flags.
         .env("RUSTC_BOOTSTRAP", "1")
@@ -73,8 +74,7 @@ fn check_binary(root: &Path, answer: u64) {
 }
 
 fn supports_cwd_remap() -> bool {
-    // Older toolchains cannot take part in this experiment. Keep the ordinary
-    // test suite usable when the selected compiler lacks the required flag.
+    // Some older compilers lack the remapping flag needed for portable seeds.
     let help = std::process::Command::new("rustc")
         .args(["-Z", "help"])
         .env("RUSTC_BOOTSTRAP", "1")
@@ -138,12 +138,24 @@ fn managed_command(
     force: bool,
     library: bool,
 ) -> std::process::Command {
+    managed_cargo("build", root, cache, enabled, force, library)
+}
+
+fn managed_cargo(
+    subcommand: &str,
+    root: &Path,
+    cache: &Path,
+    enabled: bool,
+    force: bool,
+    library: bool,
+) -> std::process::Command {
     let mut command = common::hermetic_command("cargo", cache, Some(&cache.join("absent.toml")));
     command
         .current_dir(root)
-        .args(["build", "--offline", "--quiet"])
+        .args([subcommand, "--offline", "--quiet"])
         .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_kache"))
         .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", root.join("target"))
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_BASE_DIR", root)
         .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
@@ -163,6 +175,7 @@ fn managed_command(
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env_remove("KACHE_INCREMENTAL_SEED_MAX_SIZE")
         .env("RUSTFLAGS", "");
     if library {
         command.arg("--lib");
@@ -306,6 +319,69 @@ fn default_policy_finds_a_donor_after_an_unchanged_cache_restore() {
             .any(|event| event["root"] == opted_out.to_str().unwrap()
                 && event["passthrough_reason"] == "automatic worktree seed"),
         "opt-out must not import"
+    );
+}
+
+/// `cargo clippy` runs `clippy-driver rustc …`, so its units seed like any
+/// other, but only from a checkout that linted under the same configuration.
+#[test]
+fn clippy_imports_a_seed_and_still_reports_its_lints() {
+    let clippy = std::process::Command::new("cargo")
+        .args(["clippy", "--version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !clippy || !automatic_supported() {
+        eprintln!("skipping: needs cargo clippy and rustc 1.98");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let cache = root.join("cache");
+    let _daemon = common::DaemonGuard::new(common::kache_binary(), &cache);
+    let lint = |name: &str, answer: u64, config: Option<&str>| {
+        let repo = root.join(name);
+        project(&repo, 0);
+        // The first lint is the donor's too; only the second is this edit's.
+        fs::write(
+            repo.join("src/lib.rs"),
+            format!(
+                "pub fn kept() -> u64 {{ return 7; }}\npub fn edited(v: &[u64]) -> bool {{ v.len() == 0 && v.len() != {answer} }}\n"
+            ),
+        )
+        .unwrap();
+        if let Some(config) = config {
+            fs::write(repo.join("clippy.toml"), config).unwrap();
+        }
+        let output = managed_cargo("clippy", &repo, &cache, true, true, true)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        for lint in ["clippy::needless_return", "clippy::len_zero"] {
+            assert!(stderr.contains(lint), "{name} lost {lint}: {stderr}");
+        }
+        fs::read_to_string(cache.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| {
+                event["crate_name"] == "worktree_probe" && event["root"] == repo.to_str().unwrap()
+            })
+            .expect("clippy compile event")
+    };
+
+    let donor = lint("donor", 1, None);
+    assert_eq!(donor["incremental_seed_attempt"], "no-donor", "{donor}");
+    let receiver = lint("receiver", 2, None);
+    assert_eq!(
+        receiver["incremental_seed_attempt"], "imported",
+        "{receiver}"
+    );
+    let configured = lint("configured", 3, Some("too-many-arguments-threshold = 3\n"));
+    assert_eq!(
+        configured["incremental_seed_attempt"], "no-donor",
+        "another Clippy configuration is another seed: {configured}"
     );
 }
 
@@ -813,7 +889,7 @@ fn absolute_source_keeps_file_macro_semantics_without_publishing_a_seed() {
         profile.join("incremental").display()
     ))
     .env("KACHE_INCREMENTAL_CRATES", "absolute_probe")
-    .env("KACHE_UNSTABLE", "true")
+    .env_remove("KACHE_UNSTABLE")
     .env("KACHE_PRESERVE_INCREMENTAL", "0")
     .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
     .env("KACHE_INCREMENTAL_SEED_FROM", &profile)
@@ -848,11 +924,7 @@ fn automatic_project(root: &Path) {
     }"#).unwrap();
 }
 
-fn automatic_command(
-    root: &Path,
-    unstable: &str,
-    bootstrap: Option<&str>,
-) -> std::process::Command {
+fn automatic_command(root: &Path, seeding: &str, bootstrap: Option<&str>) -> std::process::Command {
     let mut command = common::hermetic_command(
         "cargo",
         &root.join("cache"),
@@ -863,12 +935,13 @@ fn automatic_command(
         .args(["build", "--offline", "--quiet"])
         .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_kache"))
         .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", root.join("target"))
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_PRESERVE_INCREMENTAL", "0")
         .env("KACHE_INCREMENTAL_CRATES", "worktree_probe")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
-        .env("KACHE_SEED_INCREMENTAL", "0")
-        .env("KACHE_UNSTABLE", unstable)
+        .env("KACHE_SEED_INCREMENTAL", seeding)
+        .env_remove("KACHE_UNSTABLE")
         .env("KACHE_INCREMENTAL_SEED_FROM", root.join("target/debug"))
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -905,7 +978,7 @@ fn automatic_mode_scopes_bootstrap_and_preserves_explicit_selections() {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
-    for (name, unstable, bootstrap, expected, markers) in [
+    for (name, seeding, bootstrap, expected, markers) in [
         ("off", "0", None, "unset|unset", 0),
         (
             "off-with-existing-permission",
@@ -926,7 +999,7 @@ fn automatic_mode_scopes_bootstrap_and_preserves_explicit_selections() {
         let project = root.join(name);
         let _daemon = common::DaemonGuard::new(common::kache_binary(), project.join("cache"));
         automatic_project(&project);
-        let output = automatic_command(&project, unstable, bootstrap)
+        let output = automatic_command(&project, seeding, bootstrap)
             .output()
             .unwrap();
         assert!(
@@ -1028,4 +1101,131 @@ exec "$REAL_RUSTC" "$@"
             .collect::<Vec<_>>(),
         ["unset", "1"]
     );
+}
+
+/// A workspace whose library and dependency both include a file their build
+/// script generates from `gen.txt`.
+fn generated_project(root: &Path) {
+    let build = r#"fn main() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::copy("gen.txt", out.join("gen.rs")).unwrap();
+        println!("cargo:rerun-if-changed=gen.txt");
+    }"#;
+    for (dir, manifest, extra) in [
+        (
+            root.to_path_buf(),
+            "[package]\nname='worktree-probe'\nversion='0.1.0'\nedition='2024'\n\
+             [dependencies]\nprobe-dep={path='dep'}\n[workspace]\nmembers=['dep']\n",
+            "pub fn call() { probe_dep::made(); }\n",
+        ),
+        (
+            root.join("dep"),
+            "[package]\nname='probe-dep'\nversion='0.1.0'\nedition='2024'\n",
+            "",
+        ),
+    ] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        fs::write(dir.join("build.rs"), build).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            format!("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n{extra}"),
+        )
+        .unwrap();
+        fs::write(dir.join("gen.txt"), "pub fn made() {}\n").unwrap();
+    }
+}
+
+/// Private state remaps the checkout to one directory every worktree shares.
+/// Diagnostics must still name files that exist here: in the crate's own
+/// generated code, in a dependency's, and in a file rustc cannot parse, for
+/// which it writes no dep-info.
+#[test]
+fn managed_diagnostics_name_generated_files_on_disk() {
+    if !automatic_supported() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let cache = root.join("cache");
+    let _daemon = common::DaemonGuard::new(common::kache_binary(), &cache);
+    generated_project(&root);
+    let private = std::cell::Cell::new("worktree_probe,probe_dep");
+    let command = |json: bool| {
+        let mut command = managed_command(&root, &cache, true, false, false);
+        command
+            .env("KACHE_INCREMENTAL_CRATES", private.get())
+            .env("CARGO_TERM_COLOR", "never");
+        if json {
+            command.arg("--message-format=json");
+        }
+        command
+    };
+    let generated = |json: bool| -> Vec<String> {
+        let output = command(json).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let files: Vec<String> = if json {
+            stdout
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|message| message["reason"] == "compiler-message")
+                .flat_map(|message| {
+                    let diagnostic = &message["message"];
+                    let mut all = vec![diagnostic.clone()];
+                    all.extend(diagnostic["children"].as_array().unwrap().iter().cloned());
+                    all
+                })
+                .flat_map(|diagnostic| diagnostic["spans"].as_array().unwrap().clone())
+                .map(|span| span["file_name"].as_str().unwrap().to_string())
+                .collect()
+        } else {
+            stderr
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("--> "))
+                // `file:line:col`
+                .map(|at| at.rsplitn(3, ':').nth(2).unwrap().to_string())
+                .collect()
+        };
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|file| file.ends_with("gen.rs"))
+            .collect();
+        assert!(!files.is_empty(), "{stdout}{stderr}");
+        files
+    };
+    let assert_real = |files: &[String], what: &str| {
+        for file in files {
+            assert!(
+                Path::new(file).is_absolute() && Path::new(file).is_file(),
+                "{what}: {file}"
+            );
+        }
+    };
+
+    let status = command(false).status().unwrap();
+    assert!(status.success());
+    assert!(marker_count(&root) >= 2, "both crates keep private state");
+
+    for (what, file, text) in [
+        ("warning", "gen.txt", "pub fn made() { let unused = 1; }\n"),
+        (
+            "type error",
+            "gen.txt",
+            "pub fn made() { let _: u8 = \"\"; }\n",
+        ),
+        ("parse error", "gen.txt", "pub fn made( { }\n"),
+        ("dependency", "dep/gen.txt", "pub fn made(_: u8) {}\n"),
+    ] {
+        fs::write(root.join("gen.txt"), "pub fn made() {}\n").unwrap();
+        fs::write(root.join(file), text).unwrap();
+        assert_real(&generated(false), what);
+        assert_real(&generated(true), what);
+    }
+
+    // The dependent compiles as usual and reads the private path from the
+    // dependency's metadata.
+    private.set("probe_dep");
+    assert_real(&generated(false), "ordinary dependent");
+    assert_real(&generated(true), "ordinary dependent");
 }

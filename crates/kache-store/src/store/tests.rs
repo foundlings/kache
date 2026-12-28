@@ -1,9 +1,45 @@
+#[cfg(unix)]
+mod blob_seal_tests;
 mod compiler_gc_tests;
 mod cost_backfill_tests;
 
 fn connection_synchronous(db: &Connection) -> i64 {
     db.query_row("PRAGMA synchronous", [], |row| row.get(0))
         .unwrap()
+}
+
+/// One of SQLite's process-wide statistics, as `(current, highwater)`.
+fn sqlite_status(op: std::os::raw::c_int) -> (i64, i64) {
+    let (mut current, mut highwater) = (0i64, 0i64);
+    // SAFETY: sqlite3_status64 writes two i64 into the locals it is given,
+    // which outlive the call; it takes SQLite's own mutex for the read.
+    let rc = unsafe { rusqlite::ffi::sqlite3_status64(op, &mut current, &mut highwater, 0) };
+    assert_eq!(rc, rusqlite::ffi::SQLITE_OK, "a known status op");
+    (current, highwater)
+}
+
+#[test]
+fn sqlite_keeps_no_process_wide_allocation_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_index_db(&dir.path().join("index.db")).unwrap();
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    // Counting them takes one mutex for the whole process around every
+    // allocation and every page-cache overflow page, so concurrent index
+    // statements on the daemon's connections queue on it. .cargo/config.toml
+    // builds the bundled SQLite without them.
+    assert_eq!(
+        sqlite_status(rusqlite::ffi::SQLITE_STATUS_MEMORY_USED),
+        (0, 0),
+        "SQLite counts its allocations: build it with SQLITE_DEFAULT_MEMSTATUS=0"
+    );
+    assert_eq!(
+        sqlite_status(rusqlite::ffi::SQLITE_STATUS_PAGECACHE_OVERFLOW),
+        (0, 0),
+        "SQLite counts page-cache overflow: build it with SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS"
+    );
 }
 
 #[test]
@@ -357,6 +393,7 @@ fn the_cc_memo_rule_columns_arrive_once_and_older_rows_are_never_served() {
         mtime_ns,
         ctime_ns: mtime_ns,
         inode: 1,
+        refs_id: None,
     };
     // The statements 1.0.0 records a memo, a mapped hash and a verdict with.
     let record_as_older_release = |db: &Connection, memo_key: &str, mtime_ns: i64| {
@@ -520,6 +557,54 @@ fn index_from_generation_three_gains_the_crate_name_index() {
     assert_eq!(generation, INDEX_SCHEMA_GENERATION);
 }
 
+/// The size check after every upload sums a narrow index of blob sizes
+/// instead of reading every blob row, and the floor query keeps scanning the
+/// table: about two fifths of the blobs match it, so an index would add a
+/// lookup per row. A plan that changed would still return the right numbers,
+/// so the plan itself is what this pins.
+#[test]
+fn blob_size_queries_keep_the_plan_they_were_written_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let db = open_index_db(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_blobs_size;
+         INSERT INTO blobs (hash, size, refcount) VALUES ('a', 123, 1), ('b', 456, 2);",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 17_i64).unwrap();
+    drop(db);
+
+    let db = open_index_db(&path).unwrap();
+    let generation: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(generation, INDEX_SCHEMA_GENERATION);
+    let bytes: i64 = db.query_row(PHYSICAL_SIZE, [], |r| r.get(0)).unwrap();
+    assert_eq!(bytes, 579);
+    let plan = |sql: &str| -> String {
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "0"));
+        let mut stmt = db.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows.join("; ")
+    };
+
+    let sum = plan(PHYSICAL_SIZE);
+    assert!(
+        sum.contains("INDEX idx_blobs_size"),
+        "the size sum must read idx_blobs_size, plan: {sum}"
+    );
+    let floor = plan(BLOBS_AT_LEAST);
+    assert!(
+        floor.contains("SCAN") && !floor.contains("idx_blobs_size"),
+        "the floor query must scan the table, plan: {floor}"
+    );
+}
+
 /// An index stamped at generation 4 has no unit column; the next open
 /// adds it, its index, and lets the wrapper record units from then on.
 #[test]
@@ -571,6 +656,7 @@ fn an_older_release_reopening_the_index_does_not_empty_the_file_hash_memo() {
         mtime_ns: 1,
         ctime_ns: 1,
         inode: 1,
+        refs_id: None,
     };
     // The statement 1.0.0 records a row with.
     let record_as_older_release = |db: &Connection, file: &str| {
@@ -625,6 +711,126 @@ fn an_older_release_reopening_the_index_does_not_empty_the_file_hash_memo() {
     assert_eq!(served(&db, "/older-release"), None);
 }
 
+/// A newer release stamps a higher schema generation; when this release
+/// opens that index (a build-script launcher keeps running the kache that
+/// installed it, so two releases open one store for a while), it neither
+/// runs its own DDL again nor stamps its older generation over the newer
+/// one, which would make the newer release run its DDL on its next open.
+#[test]
+fn index_from_a_newer_release_keeps_its_generation_and_skips_the_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let db = open_index_db(&path).unwrap();
+    let newer = INDEX_SCHEMA_GENERATION + 1;
+    db.pragma_update(None, "user_version", newer).unwrap();
+    // Gone so a DDL pass shows: it would create the table again.
+    db.execute_batch("DROP TABLE incremental_dirs").unwrap();
+    drop(db);
+
+    let db = open_index_db(&path).unwrap();
+    let generation: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(generation, newer, "the newer generation was stamped down");
+    let tables: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'incremental_dirs'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0, "the DDL ran on an index a newer release keeps");
+}
+
+/// Even when a newer index lacks what [`crate::file_hash::has_rule_columns`]
+/// checks (an older GC rebuilt the table), the DDL that puts the columns
+/// back keeps the newer generation.
+#[test]
+fn ddl_on_a_newer_index_never_stamps_its_generation_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let db = open_index_db(&path).unwrap();
+    let newer = INDEX_SCHEMA_GENERATION + 1;
+    db.execute_batch(
+        "DROP TABLE file_hashes;
+         CREATE TABLE file_hashes (
+             path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+             ctime_ns INTEGER NOT NULL DEFAULT 0, inode INTEGER NOT NULL DEFAULT 0,
+             hash TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+         ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", newer).unwrap();
+    drop(db);
+
+    let db = open_index_db(&path).unwrap();
+    assert!(crate::file_hash::has_rule_columns(&db).unwrap());
+    let generation: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(generation, newer, "the newer generation was stamped down");
+}
+
+#[test]
+fn a_current_generation_leaves_the_wal_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_index_db(&dir.path().join("index.db")).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let wal = dir.path().join("index.db-wal");
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+
+    stamp_index_schema_generation(&db).unwrap();
+
+    // Rewriting even the same user_version appends a frame to the WAL.
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+}
+
+#[test]
+fn a_concurrent_upgrade_keeps_its_newer_generation() {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+
+    thread_local! {
+        static BLOCKED: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+    fn wait_for_writer(_: i32) -> bool {
+        BLOCKED.with(|slot| {
+            if let Some(sender) = slot.borrow_mut().take() {
+                let _ = sender.send(());
+            }
+        });
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let writer = open_index_db(&path).unwrap();
+    writer
+        .pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION - 1)
+        .unwrap();
+    let mut reader = Connection::open(&path).unwrap();
+    let newer = INDEX_SCHEMA_GENERATION + 1;
+    let upgrade =
+        rusqlite::Transaction::new_unchecked(&writer, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+    upgrade.pragma_update(None, "user_version", newer).unwrap();
+
+    let (blocked, waiting) = mpsc::channel();
+    let stamp = std::thread::spawn(move || {
+        BLOCKED.with(|slot| *slot.borrow_mut() = Some(blocked));
+        reader.busy_handler(Some(wait_for_writer)).unwrap();
+        stamp_index_schema_generation(&reader)
+    });
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    upgrade.commit().unwrap();
+    stamp.join().unwrap().unwrap();
+    let generation: i64 = writer
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(generation, newer);
+}
+
 /// GC in releases 0.27 to 1.0 opens the index when it starts and rebuilds
 /// a rowid `file_hashes` table, without `rule`, when it ends. If this
 /// release opened the index in between, the rebuild leaves generation 9 in
@@ -645,6 +851,7 @@ fn file_hashes_rebuilt_by_an_older_gc_after_the_upgrade_get_their_rule_back() {
         mtime_ns: 1,
         ctime_ns: 1,
         inode: 1,
+        refs_id: None,
     };
 
     // A store from before 0.27, just opened by the older GC.
@@ -728,6 +935,92 @@ fn opening_a_current_index_does_not_need_the_write_lock() {
     open_index_db(&path).unwrap();
 }
 
+/// A workspace with a target kache tracks and a lockfile listing `packages`.
+fn tracked_checkout(store: &Store, root: &Path, name: &str, packages: &[(&str, &str)]) -> PathBuf {
+    let workspace = root.join(name);
+    let target = workspace.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+    let lock: String = packages
+        .iter()
+        .map(|(name, version)| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\n")
+        })
+        .collect();
+    std::fs::write(workspace.join("Cargo.lock"), lock).unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    workspace
+}
+
+#[test]
+fn the_live_set_is_every_tracked_checkout_s_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    assert_eq!(store.live_registry_packages(), None, "nothing tracked");
+    tracked_checkout(&store, dir.path(), "main", &[("itoa", "1.0.11")]);
+    let branch = tracked_checkout(&store, dir.path(), "branch", &[("itoa", "1.0.10")]);
+    let live = store.live_registry_packages().unwrap();
+    assert!(live.contains("itoa@1.0.11") && live.contains("itoa@1.0.10"));
+    // A deleted worktree no longer counts.
+    std::fs::remove_dir_all(&branch).unwrap();
+    let live = store.live_registry_packages().unwrap();
+    assert!(live.contains("itoa@1.0.11") && !live.contains("itoa@1.0.10"));
+    // A checkout whose lockfile cannot be read makes the set unknown.
+    let broken = tracked_checkout(&store, dir.path(), "broken", &[("serde", "1.0.0")]);
+    std::fs::write(broken.join("Cargo.lock"), "not [ toml").unwrap();
+    assert_eq!(store.live_registry_packages(), None);
+}
+
+#[test]
+fn an_entry_no_lockfile_lists_is_an_outdated_eviction_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, committed) VALUES
+                ('old', 'itoa', 1), ('new', 'itoa', 1), ('local', 'app', 1);",
+        )
+        .unwrap();
+    store
+        .record_entry_unit("old", "u1", Some("itoa@1.0.10"))
+        .unwrap();
+    store
+        .record_entry_unit("new", "u2", Some("itoa@1.0.11"))
+        .unwrap();
+    store.record_entry_unit("local", "u3", None).unwrap();
+    let outdated = |store: &Store| -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .eviction_candidates()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.outdated)
+            .map(|entry| entry.key)
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert!(
+        outdated(&store).is_empty(),
+        "unknown live set judges nothing"
+    );
+    tracked_checkout(
+        &store,
+        dir.path(),
+        "main",
+        &[("itoa", "1.0.11"), ("app", "0.1.0")],
+    );
+    assert_eq!(outdated(&store), vec!["old"]);
+    // Recording the unit again without a package keeps the package.
+    store.record_entry_unit("old", "u1", None).unwrap();
+    assert_eq!(outdated(&store), vec!["old"]);
+}
+
 /// A put never learns its unit; the wrapper records it afterwards, and
 /// an empty unit leaves the row alone.
 #[test]
@@ -738,8 +1031,8 @@ fn record_entry_unit_updates_only_that_entry() {
         .db
         .execute_batch("INSERT INTO entries (cache_key, crate_name) VALUES ('a', 'x'), ('b', 'x');")
         .unwrap();
-    store.record_entry_unit("a", "unit-a").unwrap();
-    store.record_entry_unit("b", "").unwrap();
+    store.record_entry_unit("a", "unit-a", None).unwrap();
+    store.record_entry_unit("b", "", None).unwrap();
     let units: Vec<(String, String)> = store
         .db
         .prepare("SELECT cache_key, unit_id FROM entries ORDER BY cache_key")
@@ -1003,6 +1296,7 @@ fn independent_put_never_hardlinks_or_marks_source_readonly() {
             "",
             "",
             1,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 
@@ -1059,6 +1353,7 @@ fn put_records_the_executable_bit_from_the_compiler_output_not_the_staging_snaps
                 "",
                 "",
                 1,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
     }
@@ -1110,6 +1405,7 @@ fn put_records_no_executable_bit_for_a_non_executable_output() {
                 "",
                 "",
                 1,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
     }
@@ -1431,8 +1727,8 @@ fn materialize_blob_failure_does_not_leave_source_readonly() {
 
 // ── stage → hash → publish (review finding #3) ──────────────────────
 
-/// The put path must hash the STAGED snapshot, not the live build
-/// output: the bytes published under a digest must be exactly the bytes
+/// The put path must hash the bytes the snapshot holds, not the live
+/// build output: the bytes published under a digest must be exactly the bytes
 /// that were hashed, so a post-build mutator changing the file after the
 /// snapshot can never store content X under address H(Y).
 ///
@@ -1464,6 +1760,7 @@ fn put_stores_snapshot_bytes_matching_recorded_digest() {
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 
@@ -1573,6 +1870,210 @@ fn zero_byte_refusal_cleans_up_staged_snapshot() {
         .collect::<std::io::Result<Vec<_>>>()
         .unwrap();
     assert!(leftovers.is_empty(), "refused put left staging litter");
+}
+
+/// Distinct bytes, long enough for a block clone where the volume has one.
+fn held_output_bytes() -> Vec<u8> {
+    (0..300 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+fn put_held_output(store: &Store, output: &Path) -> String {
+    store
+        .put_rustc_with_compile_time(
+            "heldkey",
+            "held",
+            &["lib".to_string()],
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "dev",
+            &[(output.to_path_buf(), "libheld.rlib".to_string())],
+            "",
+            "",
+            1,
+            None,
+            crate::store::PutSource::HeldWhileWaiting,
+        )
+        .unwrap();
+    store.get("heldkey").unwrap().unwrap().files[0].hash.clone()
+}
+
+#[test]
+fn stored_blob_holds_the_bytes_its_hash_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("libheld.rlib");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+
+    let hash = put_held_output(&store, &output);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+/// An output someone has open for writing cannot be held; the put hashes its
+/// snapshot instead and still stores the bytes it hashed.
+#[test]
+fn put_of_an_output_open_for_writing_hashes_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("libheld.rlib");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&output).unwrap();
+    assert!(SourceHandle::held(&output).is_none());
+
+    let hash = put_held_output(&store, &output);
+    drop(writer);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+#[test]
+fn held_output_hash_needs_the_snapshot_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("libheld.rlib");
+    fs::write(&output, b"held bytes").unwrap();
+
+    let held = SourceHandle::owned(&output).unwrap();
+    assert!(held.hash(11).is_err(), "10 bytes open, 11 in the snapshot");
+    let held = SourceHandle::owned(&output).unwrap();
+    assert_eq!(
+        held.hash(10).unwrap(),
+        blake3::hash(b"held bytes").to_hex().to_string()
+    );
+}
+
+fn put_independent(store: &Store, output: &Path, source: PutSource) -> String {
+    put_independent_unchecked(store, output, source);
+    store.get("sourcekey").unwrap().unwrap().files[0]
+        .hash
+        .clone()
+}
+
+fn put_independent_unchecked(store: &Store, output: &Path, source: PutSource) {
+    store
+        .put_with_compile_time_independent(
+            "sourcekey",
+            "source",
+            &[],
+            &[],
+            "",
+            "",
+            &[(output.to_path_buf(), "source.o".to_string())],
+            "",
+            "",
+            1,
+            source,
+        )
+        .unwrap();
+}
+
+#[test]
+fn owned_source_is_hashed_directly_and_stored_as_hashed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("source.o");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+
+    let hash = put_independent(&store, &output, PutSource::Owned);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+/// Which bytes each kind hashes, seen by changing the snapshot after staging:
+/// an owned source is read directly, a snapshot put reads the snapshot.
+#[test]
+fn owned_put_reads_the_source_and_snapshot_put_reads_the_snapshot() {
+    let bytes = held_output_bytes();
+    let altered: Vec<u8> = bytes.iter().map(|byte| !byte).collect();
+    for (source, hashed) in [
+        (PutSource::Owned, bytes.clone()),
+        (PutSource::Snapshot, altered.clone()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        // A strict flush re-hashes the blob and would refuse the altered one.
+        config.deferred_durability = true;
+        let store = Store::open(&config).unwrap();
+        let output = dir.path().join("source.o");
+        fs::write(&output, &bytes).unwrap();
+        let rewrite = altered.clone();
+        let _hook = AfterStage::run(move |_, staged| fs::write(staged, &rewrite).unwrap());
+
+        put_independent_unchecked(&store, &output, source);
+        let meta: EntryMeta = serde_json::from_slice(
+            &fs::read(store.entry_dir("sourcekey").join("meta.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            meta.files[0].hash,
+            blake3::hash(&hashed).to_hex().to_string(),
+            "{source:?}"
+        );
+    }
+}
+
+/// The kind the rustc and build-script stores pass: on Windows the source
+/// refuses writers while the put stages it; the other kinds leave it writable.
+#[cfg(windows)]
+#[test]
+fn only_a_held_while_waiting_put_holds_its_source() {
+    for (source, held) in [
+        (PutSource::HeldWhileWaiting, true),
+        (PutSource::Owned, false),
+        (PutSource::Snapshot, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = Store::open(&config).unwrap();
+        let output = dir.path().join("source.o");
+        fs::write(&output, held_output_bytes()).unwrap();
+        let refused = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&refused);
+        let _hook = AfterStage::run(move |source, _| {
+            seen.set(Some(
+                fs::OpenOptions::new().write(true).open(source).is_err(),
+            ));
+        });
+
+        put_independent(&store, &output, source);
+
+        assert_eq!(refused.get(), Some(held), "{source:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn held_output_refuses_writers_renames_and_deletes() {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("libheld.rlib");
+    fs::write(&output, b"held bytes").unwrap();
+
+    let held = SourceHandle::held(&output).expect("nothing else has the output open");
+    let refused = fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+    assert!(fs::rename(&output, dir.path().join("moved.rlib")).is_err());
+    assert!(fs::remove_file(&output).is_err());
+
+    drop(held);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .expect("dropping the hold releases the output");
 }
 
 /// Publishing onto an already-present blob discards the staged snapshot
@@ -2596,14 +3097,10 @@ fn deferred_durability_verifies_pending_hits_until_the_flush() {
     assert!(strict.try_durability_flush_lock().unwrap().is_some());
 }
 
-/// A lookup reads an entry's row twice: [`Store::contains`] finds it
-/// committed, then its durable flag decides whether the blobs are hashed.
-/// Another build can evict the entry in between, and the blob outlives the
-/// row while another entry still holds it (or until the eviction's unlink,
-/// which follows its commit). A pending entry evicted in that window is still
-/// verified: a blob whose size is right and whose bytes are not is a miss.
+/// A cache entry can be evicted after the lookup opens its metadata. Another
+/// entry may still hold the blob. The old metadata cannot make it a hit.
 #[test]
-fn a_pending_entry_evicted_between_a_lookups_two_reads_is_verified() {
+fn an_entry_evicted_after_opening_metadata_is_a_miss() {
     let _env_lock = crate::test_support::process_state_test_lock();
     let _verify = EnvVarGuard::remove("KACHE_VERIFY_RESTORES");
     let dir = tempfile::tempdir().unwrap();
@@ -2621,19 +3118,94 @@ fn a_pending_entry_evicted_between_a_lookups_two_reads_is_verified() {
     fs::write(&blob, vec![b'x'; 64]).unwrap();
 
     let evictor = Store::open(&config).unwrap();
-    DURABLE_READ_HOOK.with(|slot| {
+    HIT_STATE_READ_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || evictor.remove_entry("evicted").unwrap()));
     });
     let hit = store.get("evicted").unwrap();
     assert!(
-        DURABLE_READ_HOOK.with(|slot| slot.borrow().is_none()),
-        "the lookup reached its durable read"
+        HIT_STATE_READ_HOOK.with(|slot| slot.borrow().is_none()),
+        "the lookup reached its index read"
     );
     assert!(blob.exists(), "the shared blob outlived the evicted row");
     assert!(
         hit.is_none(),
-        "a pending entry evicted between the reads is verified, not served"
+        "metadata opened before eviction must not become a hit"
     );
+}
+
+#[test]
+fn conflicting_imported_declarations_stay_disabled_until_the_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let a = r#"["a.h"]"#;
+    let b = r#"["b.h"]"#;
+    for (digit, schema, json, expected) in [
+        (Some("1"), 1, a, a),
+        (Some("2"), 1, a, a),
+        (Some("3"), 1, b, "null"),
+        (Some("4"), 1, a, "null"),
+        (None, 2, b, b),
+    ] {
+        let prediction = ImportedPrediction {
+            identity: "image-fixture",
+            schema,
+            crate_name: "fixture",
+            json,
+        };
+        if let Some(digit) = digit {
+            let key = digit.repeat(64);
+            write_verified_fixture(&store, &key, &key, "lib.rlib", None);
+            store
+                .import_restored_entry_with_prediction(&key, Some(&prediction))
+                .unwrap();
+        } else {
+            store.record_imported_prediction(&prediction).unwrap();
+        }
+        assert_eq!(
+            store
+                .file_hash_cache()
+                .get_input_prediction(prediction.identity)
+                .unwrap(),
+            Some((schema, expected.to_owned())),
+            "after importing entry {digit:?} with declarations {json}"
+        );
+    }
+}
+
+#[test]
+fn failed_imported_declarations_roll_back_the_entry_and_its_blob_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let key = "b".repeat(64);
+    write_verified_fixture(&store, &key, &key, "lib.rlib", None);
+    store.db.execute_batch("CREATE TRIGGER fail_prediction BEFORE INSERT ON input_predictions BEGIN SELECT RAISE(ABORT, 'controlled rollback'); END;").unwrap();
+    let prediction = ImportedPrediction {
+        identity: "image-fixture",
+        schema: 1,
+        crate_name: "test",
+        json: "{}",
+    };
+    assert!(
+        store
+            .import_restored_entry_with_prediction(&key, Some(&prediction))
+            .is_err()
+    );
+    assert!(!store.contains(&key));
+    assert!(!store.entry_dir(&key).exists());
+    assert!(
+        store
+            .file_hash_cache()
+            .get_input_prediction("image-fixture")
+            .unwrap()
+            .is_none()
+    );
+    let refs: i64 = store
+        .db
+        .query_row("SELECT COALESCE(SUM(refcount), 0) FROM blobs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(refs, 0);
 }
 
 /// Deferred durability covers downloaded entries too: both import paths
@@ -2696,6 +3268,98 @@ fn deferred_durability_leaves_imported_entries_pending_until_the_flush() {
         1
     );
     assert_eq!(strict.pending_durability().unwrap(), 0);
+}
+
+/// A packed prefetch imports a whole round of entries in one write
+/// transaction, and every wrapper waiting for that lock gives up after its
+/// 5 s busy timeout. The per-entry blob cleanup inside that transaction must
+/// be an indexed lookup: a scan of `blobs` per entry holds the lock for
+/// (entries x blobs) row visits.
+#[test]
+fn entry_blob_cleanup_does_not_scan_the_blob_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let mut plan = store
+        .db
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {DELETE_ENTRY_UNREFERENCED_BLOBS}"
+        ))
+        .unwrap();
+    let steps: Vec<String> = plan
+        .query_map(params!["key"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        !steps.is_empty() && !steps.iter().any(|step| step.starts_with("SCAN")),
+        "the entry blob cleanup scans a table: {steps:?}"
+    );
+}
+
+/// A build-script prediction is written after its run is stored. A writer
+/// that outlasts the first lock attempt must still allow the write to retry.
+#[test]
+fn an_input_prediction_waits_out_a_writer_like_a_compile_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(test_config(dir.path())).unwrap();
+    store
+        .record_input_prediction(None, "old", 1, Some("build_script_run"), "{}")
+        .unwrap();
+
+    // When SQLite reports a busy writer, release the other connection and
+    // refuse the attempt. Only a fresh BEGIN IMMEDIATE can then succeed.
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+    }
+    let writer = Connection::open(dir.path().join("index.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    WRITER.set(Some(writer));
+    store
+        .db
+        .busy_handler(Some(|_| {
+            drop(WRITER.take());
+            false
+        }))
+        .unwrap();
+    store
+        .record_input_prediction(Some("old"), "new", 1, Some("build_script_run"), "{}")
+        .unwrap();
+    assert!(
+        WRITER.take().is_none(),
+        "the prediction must contend for the lock"
+    );
+
+    let cache = store.file_hash_cache();
+    assert!(cache.get_input_prediction("old").unwrap().is_none());
+    assert!(cache.get_input_prediction("new").unwrap().is_some());
+}
+
+#[test]
+fn replacing_a_prediction_rolls_back_its_delete_when_the_insert_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    store
+        .record_input_prediction(None, "old", 1, None, "old payload")
+        .unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER reject_new_prediction BEFORE INSERT ON input_predictions
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+
+    assert!(
+        store
+            .record_input_prediction(Some("old"), "new", 2, None, "new payload")
+            .is_err()
+    );
+    let cache = store.file_hash_cache();
+    assert_eq!(
+        cache.get_input_prediction("old").unwrap(),
+        Some((1, "old payload".into()))
+    );
+    assert_eq!(cache.get_input_prediction("new").unwrap(), None);
 }
 
 struct DurabilitySyncObserver {
@@ -2996,33 +3660,22 @@ fn durability_verification_bounds_handles_at_the_64_record_boundary() {
                 .flush_entry_durability_with(
                     "many-artifacts",
                     |file| {
-                        // An entry past the handle bound flushes its metadata
-                        // first and verifies its blobs under the writer lock.
-                        let metadata_sync = if count == 65 {
-                            calls == 0
-                        } else {
-                            calls == count
-                        };
                         calls += 1;
-                        let must_hold_writer = count == 65 && !metadata_sync;
+                        // A flush under the lock keeps every build's index
+                        // write waiting for the journal, for as long as a
+                        // large entry's blobs take to flush.
                         let competing = rusqlite::Transaction::new_unchecked(
                             &peer.db,
                             rusqlite::TransactionBehavior::Immediate,
                         );
                         match competing {
-                            Ok(tx) => {
-                                assert!(
-                                    !must_hold_writer,
-                                    "large-entry verification must retain the writer lock"
-                                );
-                                drop(tx);
-                            }
+                            Ok(tx) => drop(tx),
                             Err(SqlError::SqliteFailure(code, _))
                                 if code.code == ErrorCode::DatabaseBusy =>
                             {
-                                assert!(
-                                    must_hold_writer,
-                                    "ordinary blob IO must run outside the writer lock"
+                                panic!(
+                                    "blob and metadata flushes must run outside the writer \
+                                     lock ({count} records)"
                                 );
                             }
                             Err(error) => panic!("unexpected writer probe: {error}"),
@@ -3047,6 +3700,70 @@ fn durability_verification_bounds_handles_at_the_64_record_boundary() {
         .unwrap();
         let last = &meta.files[count - 1];
         let blob = store.blob_path(&last.hash);
+        // A link and a time stamp on a blob between its flush and the writer
+        // lock, as a restore makes them, leave the same bytes: the blob is
+        // verified again under the lock and promoted. Other bytes of the same
+        // size put in its place are not.
+        #[cfg(unix)]
+        {
+            let original = fs::read(&blob).unwrap();
+            let link = dir.path().join("consumer.rlib");
+            assert!(
+                store
+                    .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                        fs::hard_link(&blob, &link).unwrap();
+                        fs::File::open(&blob)
+                            .unwrap()
+                            .set_modified(
+                                std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+                            )
+                            .unwrap();
+                    })
+                    .unwrap(),
+                "a blob linked after its flush was not promoted ({count} records)"
+            );
+            fs::remove_file(&link).unwrap();
+            assert_eq!(store.pending_durability().unwrap(), 0);
+
+            put();
+            assert!(
+                !store
+                    .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                        let other = blob.with_extension("other");
+                        fs::write(&other, vec![b'y'; last.size as usize]).unwrap();
+                        fs::rename(&other, &blob).unwrap();
+                    })
+                    .unwrap(),
+                "other bytes put in a blob's place after its flush were promoted ({count} records)"
+            );
+            assert_eq!(store.pending_durability().unwrap(), 1);
+            assert!(!store.entry_is_durable("many-artifacts"));
+            let restored = blob.with_extension("restored");
+            fs::write(&restored, &original).unwrap();
+            fs::rename(&restored, &blob).unwrap();
+
+            // Past the handle bound, other bytes written in place after the
+            // blob was read are the same inode: its fingerprint's times tell.
+            if count == 65 {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::File::open(&blob)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+                assert!(
+                    !store
+                        .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                            let other = vec![b'z'; original.len()];
+                            let mut file = fs::OpenOptions::new().write(true).open(&blob).unwrap();
+                            std::io::Write::write_all(&mut file, &other).unwrap();
+                        })
+                        .unwrap(),
+                    "a blob rewritten in place after its flush was promoted"
+                );
+                assert_eq!(store.pending_durability().unwrap(), 1);
+            }
+        }
         let mut permissions = fs::metadata(&blob).unwrap().permissions();
         permissions.set_readonly(false);
         fs::set_permissions(&blob, permissions).unwrap();
@@ -3366,10 +4083,26 @@ fn durability_flush_rechecks_the_verified_cas_inode() {
     assert!(store.flush_entry_durability("same-generation").unwrap());
 }
 
-/// An entry within the handle bound flushes its blobs, metadata and
-/// directory before the writer lock: on macOS each flush is an F_FULLFSYNC,
-/// and lookups and stores wait on that lock. A larger entry still flushes its
-/// blobs under it.
+/// Another file at the blob's path is not the one that was verified, even
+/// with the same bytes.
+#[test]
+fn an_opened_blob_is_fingerprinted_only_while_its_path_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let blob = dir.path().join("blob");
+    let other = dir.path().join("other");
+    fs::write(&blob, "bytes").unwrap();
+    fs::write(&other, "bytes").unwrap();
+    let opened = fs::File::open(&blob).unwrap();
+    assert_eq!(
+        open_blob_fingerprint(&blob, &opened),
+        crate::file_hash::FileFingerprint::from_path(&blob).ok()
+    );
+    assert_eq!(open_blob_fingerprint(&other, &opened), None);
+}
+
+/// An entry flushes its blobs, metadata and directory before the writer lock:
+/// on macOS each flush is an F_FULLFSYNC, and lookups and stores wait on that
+/// lock.
 #[test]
 fn durability_flush_syncs_blobs_and_metadata_before_taking_the_writer_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -3499,6 +4232,67 @@ fn get_counts_hits_and_evicts_damaged_blobs() {
         assert!(store.get("probe_key").unwrap().is_none(), "{damage}");
         assert!(!store.contains("probe_key"), "get must evict: {damage}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lookup_never_waits_for_fifo_metadata() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let entry = store.entry_dir("uncommitted");
+    fs::create_dir_all(&entry).unwrap();
+    let metadata = entry.join("meta.json");
+    let path = std::ffi::CString::new(metadata.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is NUL-terminated and lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(store.get("uncommitted").unwrap().is_none());
+    store.db.execute(
+        "INSERT INTO entries (cache_key, crate_name, committed) VALUES ('uncommitted', 'test', 1)",
+        [],
+    ).unwrap();
+    let error = store.get("uncommitted").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("entry metadata is not a regular file")
+    );
+}
+
+#[test]
+fn a_hit_stamp_from_another_connection_only_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let peer = Store::open(&config).unwrap();
+    put_test_entry(&store, dir.path(), "shared", 64);
+    store.set_last_accessed_for_test("shared", "-1 minute");
+
+    assert!(peer.get("shared").unwrap().is_some());
+    // The first lookup may have read the same stale stamp before its peer.
+    store.stamp_hit_if_due("shared").unwrap();
+    let hits = || {
+        store
+            .db
+            .query_row(
+                "SELECT hit_count FROM entries WHERE cache_key = 'shared'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(hits(), 1);
+
+    store.set_last_accessed_for_test("shared", "-1 minute");
+    peer.db
+        .execute(
+            "UPDATE entries SET committed = 0 WHERE cache_key = 'shared'",
+            [],
+        )
+        .unwrap();
+    store.stamp_hit_if_due("shared").unwrap();
+    assert_eq!(hits(), 1, "a pending publication is never stamped");
 }
 
 #[test]
@@ -3719,6 +4513,7 @@ fn put_records_known_hash_only_for_stable_outputs() {
             "",
             "",
             1,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     assert!(matches!(
@@ -4460,6 +5255,37 @@ fn put_entry(store: &Store, dir: &Path, seed: u8, crate_name: &str, content: &[u
         .unwrap();
     let _ = std::fs::remove_file(dir.join(format!("out-{seed}.rlib")));
     k
+}
+
+#[test]
+fn checkout_entries_survive_index_rebuild_outside_the_legacy_sync_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let bound = format!("checkout-{}", key(1));
+    let artifact = dir.path().join("out.rlib");
+    std::fs::write(&artifact, b"checkout path").unwrap();
+    {
+        let store = Store::open(&config).unwrap();
+        store
+            .put(
+                &bound,
+                "foo",
+                &[],
+                &[],
+                "target",
+                "debug",
+                &[(artifact, "libfoo.rlib".to_owned())],
+                "",
+                "",
+            )
+            .unwrap();
+        assert!(!config.store_dir().join(&bound).exists());
+        assert!(store.entry_dir(&bound).join("meta.json").is_file());
+    }
+    std::fs::remove_file(config.index_db_path()).unwrap();
+    let store = Store::open(&config).unwrap();
+    store.rebuild_index_from_store().unwrap();
+    assert!(store.get(&bound).unwrap().is_some());
 }
 
 #[test]
@@ -5260,6 +6086,178 @@ fn evict_leaves_an_entry_whose_blob_is_still_hardlinked_outside() {
     );
 }
 
+fn put_partly_held_entry(
+    store: &Store,
+    dir: &Path,
+    held_size: usize,
+    private_size: usize,
+) -> PathBuf {
+    let held_output = dir.join("held.a");
+    let private_output = dir.join("private.rmeta");
+    std::fs::write(&held_output, vec![1u8; held_size]).unwrap();
+    std::fs::write(&private_output, vec![2u8; private_size]).unwrap();
+    store
+        .put(
+            "partly",
+            "big_crate",
+            &["staticlib".to_string()],
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "dev",
+            &[
+                (held_output.clone(), "libbig.a".to_string()),
+                (private_output.clone(), "libbig.rmeta".to_string()),
+            ],
+            "",
+            "",
+        )
+        .unwrap();
+    store.remove_clone_for_test(&held_output);
+    if private_size == 0 {
+        fs::remove_file(&private_output).unwrap();
+    } else {
+        store.remove_clone_for_test(&private_output);
+    }
+
+    let meta = store.get("partly").unwrap().unwrap();
+    let held_hash = &meta
+        .files
+        .iter()
+        .find(|f| f.name == "libbig.a")
+        .unwrap()
+        .hash;
+    let retainer = dir.join("target-copy.a");
+    std::fs::hard_link(store.blob_path(held_hash), &retainer).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE entries SET last_accessed = datetime('now', '-1 hour') WHERE cache_key = 'partly'",
+            [],
+        )
+        .unwrap();
+    retainer
+}
+
+/// An entry with one output still hardlinked into a target directory and
+/// another that nothing else keeps: refusing it stranded the private bytes,
+/// and a store over its limit made of such entries evicted nothing at all.
+#[test]
+fn evict_frees_an_entry_that_is_only_partly_held_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_size = 100;
+    let store = Store::open(&config).unwrap();
+
+    let retainer = put_partly_held_entry(&store, dir.path(), 40, 300);
+    assert!(store.physical_size().unwrap() > config.max_size);
+
+    let stats = store.evict().unwrap();
+    assert_eq!(stats.entries_evicted, 1, "{stats:?}");
+    assert_eq!(stats.entries_unreclaimable, 0, "{stats:?}");
+    assert_eq!(stats.bytes_freed, 340, "{stats:?}");
+    assert!(stats.disk_bytes_reclaimed > 0, "{stats:?}");
+    assert_eq!(
+        stats.bytes_held, 0,
+        "the held part left with the entry: {stats:?}"
+    );
+    assert!(!store.contains("partly"));
+    assert!(store.physical_size().unwrap() <= config.max_size);
+    assert!(retainer.is_file(), "the target directory keeps its copy");
+}
+
+#[test]
+fn a_size_sweep_credits_a_partial_entry_on_the_same_basis_as_its_budget() {
+    use crate::eviction::HeldBytesBudget;
+    for budget in [HeldBytesBudget::LeftOut, HeldBytesBudget::Counted] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.held_bytes_budget = budget;
+        config.max_size = 15_000;
+        let store = Store::open(&config).unwrap();
+        let retainer = put_partly_held_entry(&store, dir.path(), 30_000, 8_000);
+        put_idle_entry(&store, dir.path(), "next", 14_000);
+        put_idle_entry(&store, dir.path(), "keep", 4_000);
+        assert_eq!(store.physical_size().unwrap(), 56_000);
+
+        // Largest first. After the partial entry goes, both budgets have
+        // 18,000 bytes left. One more eviction reaches the 13,500 target.
+        let stats = store.evict().unwrap();
+        assert_eq!(stats.entries_evicted, 2, "{budget:?}: {stats:?}");
+        assert_eq!(stats.bytes_freed, 52_000);
+        assert_eq!(stats.bytes_held, 0);
+        assert_eq!(store.physical_size().unwrap(), 4_000);
+        assert!(store.contains("keep"));
+        assert_eq!(fs::read(retainer).unwrap(), vec![1; 30_000]);
+    }
+}
+
+#[test]
+fn automatic_gc_leaves_a_partial_entry_if_its_private_bytes_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_size = 15_000;
+    let store = Store::open(&config).unwrap();
+    put_partly_held_entry(&store, dir.path(), 30_000, 8_000);
+
+    let stats = store.evict_for(SweepOrigin::Automatic).unwrap();
+    assert_eq!(stats.bytes_held, 30_000);
+    assert_eq!(stats.entries_unreclaimable, 0);
+    assert_eq!(stats.entries_evicted, 0);
+    assert!(store.contains("partly"));
+}
+
+#[test]
+fn an_empty_private_output_cannot_pay_for_evicting_a_held_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_size = 10_000;
+    config.held_bytes_budget = crate::eviction::HeldBytesBudget::Counted;
+    let store = Store::open(&config).unwrap();
+    let retainer = put_partly_held_entry(&store, dir.path(), 30_000, 0);
+
+    // A staticlib may legitimately have an empty .rmeta beside its archive.
+    // Exercise both the size sweep's probe and a removal without that probe.
+    let stats = store.evict().unwrap();
+    assert_eq!(stats.bytes_held, 30_000);
+    assert_eq!(stats.entries_unreclaimable, 1);
+    assert_eq!(stats.entries_evicted, 0);
+    assert!(matches!(
+        store
+            .remove_entry_guarded("partly", Some(EVICTION_IDLE_GRACE))
+            .unwrap(),
+        GuardedRemoval::Unreclaimable
+    ));
+    assert!(store.contains("partly"));
+    assert_eq!(fs::read(retainer).unwrap(), vec![1; 30_000]);
+}
+
+#[test]
+fn a_missing_empty_blob_cannot_pay_for_evicting_a_held_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let retainer = put_partly_held_entry(&store, dir.path(), 30_000, 0);
+
+    // The index still names the empty .rmeta, but a probe cannot find it.
+    let empty_blob = store.blob_path(blake3::hash(b"").to_hex().as_str());
+    assert_eq!(fs::metadata(&empty_blob).unwrap().len(), 0);
+    unlink_blob(&empty_blob);
+    assert!(!empty_blob.try_exists().unwrap());
+
+    let candidates = store
+        .eviction_candidates_for(SweepOrigin::Requested)
+        .unwrap();
+    let held = store.held_by_live_files(&candidates).unwrap();
+    assert_eq!(held.refused.get("partly"), Some(&30_000));
+    assert!(matches!(
+        store
+            .remove_entry_guarded("partly", Some(EVICTION_IDLE_GRACE))
+            .unwrap(),
+        GuardedRemoval::Unreclaimable
+    ));
+    assert!(store.contains("partly"));
+    assert_eq!(fs::read(retainer).unwrap(), vec![1; 30_000]);
+}
+
 #[test]
 fn shared_entry_retention_requires_the_last_positive_reference() {
     assert!(holds_last_reference(1, 1));
@@ -5459,6 +6457,109 @@ fn durable_upload_key_enumeration_is_bounded_and_fails_closed_on_read_error() {
     );
 }
 
+/// A writer with a scoped prefix queues in `upload-queue-<scope>`; an
+/// eviction of the shared store keeps those entries like the unscoped
+/// spool's, and a scoped writer's queue never hides another scope's.
+#[test]
+fn every_upload_spool_of_the_store_pins_its_entries_against_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, config) = store_with_one_evictable_entry(dir.path(), &key);
+    let scoped = dir.path().join("upload-queue-pr-0123abcd");
+    fs::create_dir_all(&scoped).unwrap();
+    let intent = scoped.join(format!("{key}.json"));
+    fs::write(&intent, b"{}").unwrap();
+
+    let unscoped_key = "e".repeat(64);
+    let other_key = "f".repeat(64);
+    let other = dir.path().join("upload-queue-pr-89abcdef");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join(format!("{other_key}.json")), b"{}").unwrap();
+    fs::create_dir_all(config.upload_spool_dir()).unwrap();
+    fs::write(
+        config
+            .upload_spool_dir()
+            .join(format!("{unscoped_key}.json")),
+        b"{}",
+    )
+    .unwrap();
+    // Neither is a spool: a directory without the scope separator, and a
+    // stray file that must not abort the sweep.
+    let not_a_spool = dir.path().join("upload-queue.old");
+    fs::create_dir_all(&not_a_spool).unwrap();
+    fs::write(not_a_spool.join(format!("{}.json", "a".repeat(64))), b"{}").unwrap();
+    fs::write(dir.path().join("upload-queue-stray"), b"not a spool").unwrap();
+
+    assert_eq!(
+        store.durable_upload_keys().unwrap(),
+        std::collections::HashSet::from([key.clone(), unscoped_key, other_key])
+    );
+    let size = store.evict().unwrap();
+    assert!(size.entries_pinned >= 1);
+    assert!(store.contains(&key));
+    let pressure = store.evict_for_disk_pressure(|| false).unwrap();
+    assert!(pressure.entries_pinned >= 1);
+    assert!(store.contains(&key));
+
+    fs::remove_file(intent).unwrap();
+    store.evict().unwrap();
+    assert!(!store.contains(&key), "a retired intent no longer pins");
+}
+
+/// Publishing an intent takes no lock, so one can land after a sweep read the
+/// spools: the walk looks again right before it removes the entry, in every
+/// spool of the store.
+#[test]
+fn an_intent_published_during_a_sweep_pins_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, config) = store_with_one_evictable_entry(dir.path(), &key);
+    let sweep = |store: &Store| {
+        store.apply_eviction(
+            std::slice::from_ref(&key),
+            &std::collections::HashMap::new(),
+            "test",
+            None,
+            None,
+            // What the sweep read before the intent was published.
+            &std::collections::HashSet::new(),
+            &HeldByLiveFiles::default(),
+            &mut || false,
+        )
+    };
+    for spool in [
+        config.upload_spool_dir(),
+        dir.path().join("upload-queue-pr-0123abcd"),
+    ] {
+        fs::create_dir_all(&spool).unwrap();
+        let intent = spool.join(format!("{key}.json"));
+        fs::write(&intent, b"{}").unwrap();
+        let stats = sweep(&store);
+        assert_eq!(stats.entries_pinned, 1, "{}", spool.display());
+        assert!(store.contains(&key));
+        fs::remove_file(intent).unwrap();
+    }
+    assert_eq!(sweep(&store).entries_evicted, 1);
+    assert!(!store.contains(&key));
+}
+
+#[test]
+fn listing_upload_spools_tolerates_only_a_missing_cache_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(test_config(dir.path())).unwrap();
+    store.config.cache_dir = dir.path().join("missing");
+    assert!(store.durable_upload_keys().unwrap().is_empty());
+
+    let file = dir.path().join("a-file");
+    fs::write(&file, b"not a directory").unwrap();
+    store.config.cache_dir = file;
+    let blocked = store.upload_spool_dirs().unwrap_err();
+    assert_eq!(
+        blocked.to_string(),
+        format!("reading {}", store.config.cache_dir.display())
+    );
+}
+
 /// #594 step 2, end to end: evicting an entry records a tombstone with the
 /// features the decision used, and a later lookup for that key marks it as
 /// demanded. That demand is the observation a live-store snapshot can never
@@ -5484,6 +6585,7 @@ fn eviction_records_a_tombstone_and_a_later_lookup_marks_demand() {
             "",
             "",
             2500,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     store.remove_clone_for_test(&out);
@@ -5510,7 +6612,10 @@ fn eviction_records_a_tombstone_and_a_later_lookup_marks_demand() {
         )
         .unwrap();
     assert_eq!(key, "doomed");
-    assert_eq!(policy, "size-pressure", "records which policy chose it");
+    assert_eq!(
+        policy, "size-pressure-first-hit",
+        "records which policy chose it"
+    );
     assert_eq!(cost, 2500, "records the rebuild cost that was destroyed");
     assert!(demanded.is_none(), "not demanded yet");
     assert_eq!(store.tombstone_stats().unwrap(), (1, 0));
@@ -5601,8 +6706,14 @@ fn tombstones_are_pruned_by_age_and_re_eviction_resets_the_record() {
         reclaimable_bytes: None,
         recently_accessed: false,
         recently_imported: false,
+        outdated: false,
+        executable: false,
     };
-    store.record_tombstone(&features, "size-pressure", Some(("value-density", false)));
+    store.record_tombstone(
+        &features,
+        "size-pressure-first-hit",
+        Some(("value-density", false)),
+    );
     assert_eq!(
         store.tombstone_stats().unwrap(),
         (1, 0),
@@ -5633,6 +6744,7 @@ fn put_records_compile_time_and_eviction_can_see_it() {
             "",
             "",
             4321,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 
@@ -5677,6 +6789,7 @@ fn backfill_compile_times_recovers_pre_index_entries() {
             "",
             "",
             7777,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     // Simulate a row written before the column existed. meta.json still
@@ -5732,6 +6845,7 @@ fn backfill_compile_times_is_bounded_per_sweep_and_converges() {
                 "",
                 "",
                 100,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
     }
@@ -5774,6 +6888,7 @@ fn recover_legacy_compile_cost(blocking_rows: usize) -> (Vec<usize>, i64, i64) {
             "",
             "",
             60_000,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     let mut template = serde_json::to_value(store.stored_meta("template").unwrap()).unwrap();
@@ -5858,10 +6973,12 @@ fn backfill_compile_times_recovers_cost_inside_the_first_batch() {
 }
 
 /// #595 equivalence guard: the Rust `SizePressurePolicy` ranking must match
-/// the SQL `ORDER BY` it replaced, entry for entry. This is the property
-/// that makes the refactor a no-op — if someone later changes the scoring
-/// formula, this test is what tells them they changed behavior, not just
-/// structure. Deliberately uses awkward inputs (zero size, zero idle,
+/// the SQL `ORDER BY` it replaced, entry for entry, within each freshness
+/// tier. The policy ranks entries stored or hit in the last two hours after
+/// stale ones, which the SQL did not, so the test moves those entries to the
+/// end of the SQL order and keeps the SQL's order inside each tier. If
+/// someone later changes the scoring formula, this test is what tells them
+/// they changed behavior, not just structure. Deliberately uses awkward inputs (zero size, zero idle,
 /// equal scores) since those are where the SQL's MAX() clamps mattered.
 #[test]
 fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
@@ -5913,6 +7030,24 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     let candidates = store.eviction_candidates().unwrap();
     let policy_order = crate::eviction::SizePressurePolicy.select(&candidates);
 
+    // Move the fresh entries to the end of the SQL order, keeping the SQL's
+    // order inside each tier.
+    let fresh: std::collections::HashSet<&str> = candidates
+        .iter()
+        .filter(|e| crate::eviction::is_fresh(e))
+        .map(|e| e.key.as_str())
+        .collect();
+    assert_eq!(
+        fresh,
+        ["small_hot", "just_touched"].into_iter().collect(),
+        "the seed must fill both tiers"
+    );
+    let (stale_sql, fresh_sql): (Vec<String>, Vec<String>) = sql_order
+        .iter()
+        .cloned()
+        .partition(|k| !fresh.contains(k.as_str()));
+    let expected = [stale_sql, fresh_sql].concat();
+
     // Compare by score rather than raw position: SQLite and Rust may break
     // exact ties (twin_a/twin_b) in either order, and that is not a
     // behavior difference. Any genuine ranking divergence still fails.
@@ -5923,7 +7058,7 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     let seq =
         |order: &[String]| -> Vec<f64> { order.iter().map(|k| score_of[k.as_str()]).collect() };
     assert_eq!(
-        seq(&sql_order),
+        seq(&expected),
         seq(&policy_order),
         "policy ranking diverged from the SQL it replaced\n  sql:    {sql_order:?}\n  policy: {policy_order:?}"
     );
@@ -6325,7 +7460,9 @@ fn test_incremental_dir_registry_deduplicates_and_cleans() {
         .unwrap();
     assert_eq!(count_before, 2);
 
-    let cleaned = store.clean_registered_incremental_dirs().unwrap();
+    let cleaned = store
+        .clean_registered_incremental_dirs(|_| Some(()))
+        .unwrap();
     assert_eq!(cleaned, 1);
     assert!(!incremental_dir.exists());
 
@@ -6703,7 +7840,9 @@ fn clean_registered_incremental_dirs_prunes_a_non_directory_path() {
     std::fs::write(&bogus, b"i am a file").unwrap();
     store.remember_incremental_dir(&bogus).unwrap();
 
-    let cleaned = store.clean_registered_incremental_dirs().unwrap();
+    let cleaned = store
+        .clean_registered_incremental_dirs(|_| Some(()))
+        .unwrap();
     assert_eq!(cleaned, 0, "a non-directory is pruned, not cleaned");
     // The file is left in place (we only remove directories), but its row is gone.
     assert!(bogus.exists(), "the non-directory file is not deleted");
@@ -6714,6 +7853,54 @@ fn clean_registered_incremental_dirs_prunes_a_non_directory_path() {
         })
         .unwrap();
     assert_eq!(remaining, 0, "the bogus registration was pruned");
+}
+
+/// A directory a build may be using is left in place and stays registered,
+/// so a later pass that can hold it removes it.
+#[test]
+fn clean_registered_incremental_dirs_spares_a_directory_it_cannot_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let busy = dir.path().join("busy/debug/incremental");
+    let idle = dir.path().join("idle/debug/incremental");
+    for incremental in [&busy, &idle] {
+        std::fs::create_dir_all(incremental.join("s-session-working")).unwrap();
+        store.remember_incremental_dir(incremental).unwrap();
+    }
+    let registered = || -> i64 {
+        store
+            .db
+            .query_row("SELECT COUNT(*) FROM incremental_dirs", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+
+    let held = std::cell::RefCell::new(Vec::new());
+    let cleaned = store
+        .clean_registered_incremental_dirs(|path| {
+            held.borrow_mut().push(path.to_path_buf());
+            (path != busy).then_some(())
+        })
+        .unwrap();
+    assert_eq!(cleaned, 1);
+    assert!(
+        busy.join("s-session-working").is_dir(),
+        "a busy dir is kept"
+    );
+    assert!(!idle.exists());
+    assert_eq!(registered(), 1, "the busy dir stays registered");
+    assert_eq!(held.borrow().len(), 2, "each existing dir is asked about");
+
+    assert_eq!(
+        store
+            .clean_registered_incremental_dirs(|_| Some(()))
+            .unwrap(),
+        1
+    );
+    assert!(!busy.exists());
+    assert_eq!(registered(), 0);
 }
 
 #[cfg(unix)]
@@ -6733,7 +7920,9 @@ fn clean_registered_incremental_dirs_keeps_row_when_remove_fails() {
     store.remember_incremental_dir(&incremental_dir).unwrap();
 
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let cleaned = store.clean_registered_incremental_dirs().unwrap();
+    let cleaned = store
+        .clean_registered_incremental_dirs(|_| Some(()))
+        .unwrap();
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     assert_eq!(cleaned, 0, "failed removals are not counted as cleaned");
@@ -11220,6 +12409,7 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
                 "",
                 "",
                 compile_ms,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         store.remove_clone_for_test(&src);
@@ -11278,12 +12468,13 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
             .execute_batch(
                 "INSERT INTO eviction_tombstones
                     (cache_key, policy, compile_time_ms, shadow_policy, shadow_would_evict, demanded_at)
-                 VALUES ('agreed_row', 'size-pressure', 500, 'value-density', 1, datetime('now'));
+                 VALUES ('agreed_row', 'size-pressure-first-hit', 500, 'value-density', 1, datetime('now')),
+                        ('earlier_ranking', 'size-pressure', 500, 'value-density', 1, datetime('now'));
                  INSERT INTO eviction_tombstones (cache_key, policy, compile_time_ms)
-                 VALUES ('pre_shadow_row', 'size-pressure', 500);
+                 VALUES ('pre_shadow_row', 'size-pressure-first-hit', 500);
                  INSERT INTO eviction_tombstones
                     (cache_key, policy, compile_time_ms, shadow_policy, shadow_would_evict)
-                 VALUES ('unknown_cost_row', 'size-pressure', 0, 'value-density', 0);",
+                 VALUES ('unknown_cost_row', 'size-pressure-first-hit', 0, 'value-density', 0);",
             )
             .unwrap();
     assert_eq!(
@@ -11326,6 +12517,7 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
                 "",
                 "",
                 compile_ms,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         store.remove_clone_for_test(&src);
@@ -11406,12 +12598,29 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
         .into_iter()
         .find(|entry| entry.key == "small_cheap")
         .unwrap();
-    store.record_shadow_victims("value-density", "2026-01-01 00:00:00", &[&victim]);
+    let live = crate::eviction::SIZE_PRESSURE_POLICY;
+    store.record_shadow_victims(live, "value-density", "2026-01-01 00:00:00", &[&victim]);
     let again: String = store
         .db
         .query_row("SELECT swept_at FROM shadow_victims", [], |row| row.get(0))
         .unwrap();
     assert_eq!(again, first);
+
+    // Rows of an earlier ranking are left out of the comparison, and the
+    // next sweep of the current one replaces them.
+    store
+        .db
+        .execute_batch(
+            "UPDATE shadow_victims SET live_policy = '';
+             INSERT INTO eviction_tombstones
+                (cache_key, policy, size, compile_time_ms, shadow_policy, shadow_would_evict)
+             VALUES ('earlier', 'size-pressure', 9, 9, 'value-density', 1);",
+        )
+        .unwrap();
+    assert_eq!(store.shadow_counterfactual().unwrap().shadow.evicted, 0);
+    store.record_shadow_victims(live, "value-density", "2026-01-01 00:00:00", &[&victim]);
+    let replaced = store.shadow_counterfactual().unwrap();
+    assert_eq!((replaced.live.evicted, replaced.shadow.evicted), (1, 1));
 
     // Retention follows the tombstones.
     store.prune_tombstones(0).unwrap();
@@ -11433,6 +12642,8 @@ fn shadow_only_victims_skip_what_the_sweep_protects() {
         reclaimable_bytes: Some(1),
         recently_accessed: key == "recent",
         recently_imported: key == "imported",
+        outdated: false,
+        executable: false,
     };
     let all: Vec<_> = ["evicted", "durable", "held", "recent", "imported", "plain"]
         .into_iter()
@@ -12102,6 +13313,41 @@ fn key_lock_sweep_stats_report_what_remains() {
 }
 
 #[test]
+fn key_lock_sweep_uses_the_checkout_entry_directory_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let bound = format!("checkout-{}", key(1));
+    let lock = store.try_lock(&bound).unwrap().unwrap();
+    let path = store.entry_dir(&bound).with_extension("lock");
+    assert!(path.is_file());
+    drop(lock);
+    set_age(&path, TWO_HOURS);
+    let unrelated = aged_key_lock(&config, &bound, TWO_HOURS);
+    assert_eq!(
+        sweep_key_locks(&store, KEY_LOCK_SWEEP_CAP),
+        KeyLockSweepStats {
+            seen: 1,
+            removed: 1
+        }
+    );
+    assert!(!path.exists());
+    assert!(unrelated.exists());
+
+    store.insert_entry_row_for_test(&bound);
+    drop(store.try_lock(&bound).unwrap().unwrap());
+    set_age(&path, TWO_HOURS);
+    assert_eq!(
+        sweep_key_locks(&store, KEY_LOCK_SWEEP_CAP),
+        KeyLockSweepStats {
+            seen: 1,
+            removed: 0
+        }
+    );
+    assert!(path.exists());
+}
+
+#[test]
 fn key_lock_sweep_removes_a_stale_lock_whose_key_has_no_entry() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
@@ -12657,13 +13903,18 @@ fn acquire_reopens_when_the_lock_file_was_replaced_between_open_and_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut opens = 0;
-    let lock = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        if opens == 1 {
-            std::fs::remove_file(&path).unwrap();
-            std::fs::write(&path, b"another claimant").unwrap();
-        }
-    })
+    let lock = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            if opens == 1 {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, b"another claimant").unwrap();
+            }
+        },
+        true,
+    )
     .unwrap()
     .expect("lock acquired");
     assert_eq!(opens, 2);
@@ -12687,12 +13938,17 @@ fn acquire_reopens_when_the_lock_file_was_unlinked_between_open_and_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut opens = 0;
-    let lock = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        if opens == 1 {
-            std::fs::remove_file(&path).unwrap();
-        }
-    })
+    let lock = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            if opens == 1 {
+                std::fs::remove_file(&path).unwrap();
+            }
+        },
+        true,
+    )
     .unwrap()
     .expect("lock acquired");
     assert_eq!(opens, 2);
@@ -12702,18 +13958,38 @@ fn acquire_reopens_when_the_lock_file_was_unlinked_between_open_and_lock() {
 }
 
 #[test]
+fn an_unmarked_lock_excludes_without_writing_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot");
+    std::fs::write(&path, b"").unwrap();
+    let lock = StoreLock::try_acquire_unmarked(&path)
+        .unwrap()
+        .expect("lock acquired");
+    assert!(StoreLock::try_acquire(&path).unwrap().is_none());
+    drop(lock);
+    // Read after release: Windows refuses reads of a locked range.
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(StoreLock::try_acquire_unmarked(&path).unwrap().is_some());
+}
+
+#[test]
 fn acquire_yields_to_the_claimant_holding_the_replacement_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut winner = None;
     let mut opens = 0;
-    let lock = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        if opens == 1 {
-            std::fs::remove_file(&path).unwrap();
-            winner = StoreLock::try_acquire(&path).unwrap();
-        }
-    })
+    let lock = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            if opens == 1 {
+                std::fs::remove_file(&path).unwrap();
+                winner = StoreLock::try_acquire(&path).unwrap();
+            }
+        },
+        true,
+    )
     .unwrap();
     assert!(winner.is_some());
     assert!(lock.is_none(), "only one claimant may hold the key");
@@ -12725,10 +14001,15 @@ fn acquire_gives_up_after_a_bounded_number_of_replacements() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut opens = 0u32;
-    let result = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        std::fs::remove_file(&path).unwrap();
-    });
+    let result = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            std::fs::remove_file(&path).unwrap();
+        },
+        true,
+    );
     assert!(result.is_err());
     assert_eq!(opens, LOCK_OPEN_ATTEMPTS);
 }
@@ -13801,6 +15082,60 @@ fn verified_batch_import_is_atomic_and_registers_every_entry() {
     assert_eq!(refcounts, vec![1, 1]);
 }
 
+#[test]
+fn verified_batch_import_preserves_other_owners_of_a_partial_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let key = "a".repeat(64);
+    let shared = content_hash(b"shared");
+    let private = content_hash(b"old");
+    put_outputs(
+        &store,
+        dir.path(),
+        "owner",
+        "one",
+        &[("shared.rlib", b"shared")],
+    );
+    put_outputs(
+        &store,
+        dir.path(),
+        &key,
+        "one",
+        &[("shared.rlib", b"shared"), ("old.rmeta", b"old")],
+    );
+    // A partial import counted its private blob but left the shared one's
+    // count at the other owner's single reference.
+    store
+        .db
+        .execute(
+            "UPDATE entries SET committed = 0 WHERE cache_key = ?1",
+            [&key],
+        )
+        .unwrap();
+    store
+        .db
+        .execute("UPDATE blobs SET refcount = 1 WHERE hash = ?1", [&shared])
+        .unwrap();
+    let restored = write_verified_fixture(&store, &key, &key, "replacement.rlib", None);
+    let imported_hash = restored.meta.files[0].hash.clone();
+
+    assert_eq!(
+        store.import_verified_restored_entries(&[restored]).unwrap(),
+        1
+    );
+    assert_eq!(blob_refcount(&store, &shared), Some(1));
+    assert_eq!(blob_refcount(&store, &private), None);
+    assert_eq!(blob_refcount(&store, &imported_hash), Some(1));
+    assert_blob_refs_match_mappings(&store);
+    assert_eq!(store.sweep_orphan_blobs(Duration::ZERO).unwrap().removed, 1);
+    assert!(!store.blob_path(&private).exists());
+    assert_eq!(
+        fs::read(store.blob_path(&shared)).unwrap().as_slice(),
+        b"shared"
+    );
+    assert!(store.get(&key).unwrap().is_some());
+}
+
 fn write_verified_fixture(
     store: &Store,
     key: &str,
@@ -14741,6 +16076,53 @@ fn ineligible_ingest_records_ineligible_reason() {
     );
 }
 
+/// A removal counts toward the write slice for as long as it held the lock,
+/// not for what it waited for it or did once it had let go: a sweep on a busy
+/// index used to pause after nearly every removal.
+#[test]
+fn eviction_write_pacer_counts_the_time_a_removal_held_the_lock() {
+    let (slice, pause) = (EVICTION_WRITE_SLICE, EVICTION_WRITE_PAUSE);
+    let took = Duration::from_secs(1);
+    let reclaimed = |write_lock_held| {
+        GuardedRemoval::Reclaimed(RemovalReclaim {
+            write_lock_held,
+            ..RemovalReclaim::default()
+        })
+    };
+    let mut pacer = EvictionWritePacer::new(slice, pause);
+    assert_eq!(pacer.after_removal(&reclaimed(slice / 2), took), None);
+    assert_eq!(
+        pacer.after_removal(&reclaimed(slice / 2), took),
+        Some(pause)
+    );
+    // One that kept its entry held it too, and does not say how long.
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Skipped, took),
+        Some(pause)
+    );
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Unreclaimable, took),
+        Some(pause)
+    );
+}
+
+/// A reclaimed entry says how long its removal held the write lock, and that
+/// is part of the removal's own time.
+#[test]
+fn a_removal_reports_how_long_it_held_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, _config) = store_with_one_evictable_entry(dir.path(), &key);
+    let started = std::time::Instant::now();
+    let removal = store.remove_entry_guarded(&key, None).unwrap();
+    let took = started.elapsed();
+    let GuardedRemoval::Reclaimed(reclaim) = removal else {
+        panic!("the entry is removed: {removal:?}");
+    };
+    assert!(reclaim.write_lock_held > Duration::ZERO);
+    assert!(reclaim.write_lock_held <= took);
+}
+
 #[test]
 fn eviction_write_pacer_pauses_once_per_full_slice() {
     let slice = Duration::from_millis(50);
@@ -14966,6 +16348,106 @@ fn put_idle_entry(store: &Store, dir: &Path, key: &str, size: usize) -> PathBuf 
     store.blob_path(&meta.files[0].hash)
 }
 
+#[test]
+fn eviction_requires_two_strictly_newer_local_dev_builds_of_the_same_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, unit_id, committed, profile, size, created_at)
+             VALUES ('a','app','u',1,'dev',33554432,'2026-01-01'),
+                    ('b','app','u',1,'dev',33554432,'2026-01-02'),
+                    ('c','app','u',1,'dev',33554432,'2026-01-03');",
+        )
+        .unwrap();
+    let selected = || store.revision_pressure_policy().unwrap().superseded;
+    assert_eq!(selected(), ["a".to_owned()].into());
+    for change in [
+        "profile='release'",
+        "unit_id=''",
+        "registry_package='app@1'",
+        "committed=0",
+        "hit_count=1 WHERE cache_key='a'",
+        "crate_name='other' WHERE cache_key='b'",
+        "unit_id='other' WHERE cache_key='c'",
+        "profile='release' WHERE cache_key='c'",
+        "registry_package='app@1' WHERE cache_key='b'",
+        "committed=0 WHERE cache_key='b'",
+        "created_at='2026-01-01' WHERE cache_key='b'",
+    ] {
+        store
+            .db
+            .execute_batch(&format!("SAVEPOINT test; UPDATE entries SET {change};"))
+            .unwrap();
+        assert!(selected().is_empty(), "{change}");
+        store
+            .db
+            .execute_batch("ROLLBACK TO test; RELEASE test;")
+            .unwrap();
+    }
+}
+
+#[test]
+fn eviction_reclaims_a_superseded_dev_revision_before_a_larger_current_one() {
+    for disk_pressure in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.max_size = 64 << 20;
+        let store = Store::open(&config).unwrap();
+        for (key, size) in [("old", 32 << 20), ("previous", 1024), ("current", 36 << 20)] {
+            put_idle_entry(&store, dir.path(), key, size);
+        }
+        store
+            .db
+            .execute_batch(
+                "UPDATE entries SET crate_name='app', unit_id='abc', hit_count=0,
+                last_accessed=datetime('now','-4 hours'),
+                created_at=datetime('now',CASE cache_key WHEN 'old' THEN '-6 hours'
+                    WHEN 'previous' THEN '-5 hours' ELSE '-4 hours' END);",
+            )
+            .unwrap();
+        let stats = if disk_pressure {
+            // Free space recovers once the first entry is gone.
+            store
+                .evict_for_disk_pressure(|| !store.contains("old") || !store.contains("current"))
+                .unwrap()
+        } else {
+            store.evict().unwrap()
+        };
+        assert_eq!(stats.entries_evicted, 1, "disk pressure: {disk_pressure}");
+        assert!(!store.contains("old"));
+        assert!(store.contains("previous") && store.contains("current"));
+        assert_eq!(store.physical_size().unwrap(), (36 << 20) + 1024);
+    }
+}
+
+#[test]
+fn eviction_candidates_tell_executables_from_shared_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, crate_type, profile, committed)
+             VALUES ('test','app','','dev',1),
+                    ('program','app','bin','release',1),
+                    ('library','app','lib','dev',1),
+                    ('build-script','build_script_build','bin','dev',1),
+                    ('c-object','app.c','','',1);",
+        )
+        .unwrap();
+    let mut executables: Vec<_> = store
+        .eviction_candidates()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.executable)
+        .map(|e| e.key)
+        .collect();
+    executables.sort();
+    assert_eq!(executables, ["program", "test"]);
+}
+
 /// Bytes a target directory still holds are not bytes a sweep can free,
 /// so they do not count toward what it has to free (#1206). The sweep
 /// used to evict every other entry trying to get under a budget those
@@ -15161,7 +16643,7 @@ fn a_shared_blob_held_outside_is_no_entrys_held_bytes() {
     let candidates = store
         .eviction_candidates_for(SweepOrigin::Requested)
         .unwrap();
-    assert!(store.held_by_live_files(&candidates).unwrap().is_empty());
+    assert_eq!(store.held_by_live_files(&candidates).unwrap().total(), 0);
 }
 
 /// Only a sweep with a byte budget probes: the others remove what their
@@ -15295,15 +16777,18 @@ mod size_sweep_properties {
                     std::fs::hard_link(&blob, dir.path().join(format!("target-{key}"))).unwrap();
                 }
             }
-            // One reference instant, so every entry's idle time moves together.
+            // The model and sweep read the clock separately. SQLite can round
+            // exactly two hours down in the first read and up a millisecond
+            // later. Keep idle entries away from the freshness boundary and
+            // exact score ties. is_fresh_ends_at_fresh_entry_hours tests the boundary.
             let now: String = store.db.query_row("SELECT datetime('now')", [], |row| row.get(0)).unwrap();
             for (key, spec) in keys.iter().zip(&specs) {
-                let hours = if spec.recent { 0 } else { spec.idle_hours };
+                let minutes = if spec.recent { 0 } else { spec.idle_hours * 60 + 15 };
                 store
                     .db
                     .execute(
                         "UPDATE entries SET last_accessed = datetime(?1, ?2), hit_count = ?3 WHERE cache_key = ?4",
-                        params![now, format!("-{hours} hours"), spec.hits, key],
+                        params![now, format!("-{minutes} minutes"), spec.hits, key],
                     )
                     .unwrap();
             }
@@ -15496,7 +16981,7 @@ fn read_only_store_serves_hits_and_writes_nothing() {
         "rebuild_index_from_store must be refused on a read-only store"
     );
     assert!(
-        ro.record_entry_unit("rokey1", "unit").is_err(),
+        ro.record_entry_unit("rokey1", "unit", None).is_err(),
         "record_entry_unit must be refused on a read-only store"
     );
     assert!(
@@ -15619,7 +17104,7 @@ fn read_only_store_serves_hits_and_writes_nothing() {
         "forget_target_root_with_identity must be refused on a read-only store: {refused:#}"
     );
     assert!(
-        ro.clean_registered_incremental_dirs().is_err(),
+        ro.clean_registered_incremental_dirs(|_| Some(())).is_err(),
         "clean_registered_incremental_dirs must be refused on a read-only store"
     );
     // The file-hash memo writers are best-effort; on a read-only connection
@@ -15652,6 +17137,171 @@ fn read_only_store_sees_entries_committed_after_it_opened() {
     );
 }
 
+/// The last writer to close keeps the WAL side files, so a reader opened
+/// after every writer has gone still finds the entries.
+#[test]
+fn read_only_store_hits_after_the_last_writer_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    {
+        let owner = Store::open(&config).unwrap();
+        ro_put(&owner, src.path(), "kept", b"bytes");
+        let limit: i64 = owner
+            .db
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(limit, 16 << 20, "a kept WAL is bounded");
+    }
+    for side in ["index.db-wal", "index.db-shm"] {
+        assert!(
+            dir.path().join(side).is_file(),
+            "{side} outlived its writer"
+        );
+    }
+    let ro = Store::open_read_only(&config).unwrap();
+    assert!(ro.get("kept").unwrap().is_some());
+}
+
+/// The daemon opens a read-only store beside its own connections when the
+/// shared one is busy. Closing any descriptor of index.db drops every POSIX
+/// lock this process holds on it, so the open must not touch the file
+/// outside SQLite: the owner's shared lock has to survive it.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    ro_put(&owner, src.path(), "k", b"bytes");
+    // A global /proc/locks scan can miss entries as unrelated locks change.
+    // Query this inode instead. An OFD request conflicts even with our own
+    // POSIX locks. Keep the descriptor open until the owner has closed.
+    let index = fs::File::open(config.index_db_path()).unwrap();
+    let owner_holds_lock = || {
+        // SAFETY: zero selects the entire file from SEEK_SET with l_pid = 0.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        // SAFETY: the descriptor and writable flock outlive the query.
+        let rc = unsafe { libc::fcntl(index.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        lock.l_type == libc::F_RDLCK as libc::c_short
+            && lock.l_pid == std::process::id() as libc::pid_t
+    };
+    assert!(
+        owner_holds_lock(),
+        "the owner's WAL connection holds a shared lock"
+    );
+    let ro = Store::open_read_only(&config).unwrap();
+    assert!(ro.contains("k"));
+    drop(ro);
+    assert!(
+        owner_holds_lock(),
+        "a read-only open in the owner's process must not drop the owner's lock"
+    );
+
+    for name in ["index.db-wal", "index.db-shm"] {
+        let side = dir.path().join(name);
+        let saved = dir.path().join("saved-side-file");
+        fs::rename(&side, &saved).unwrap();
+        let result = Store::open_live_read_only(&config);
+        fs::rename(&saved, &side).unwrap();
+        let err = result.err().expect("a live index needs both side files");
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(
+            owner_holds_lock(),
+            "a missing {name} must not drop the lock"
+        );
+    }
+    drop(owner);
+    assert!(
+        !owner_holds_lock(),
+        "closing the owner must release the lock"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_read_only_open_preserves_a_snapshot_across_a_writer_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    owner
+        .db
+        .execute_batch("CREATE TABLE lock_test (id INTEGER); INSERT INTO lock_test VALUES (1);")
+        .unwrap();
+    let snapshot = owner.db.unchecked_transaction().unwrap();
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM lock_test", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(&snapshot), 1);
+    let reader = Store::open_live_read_only(&config).unwrap();
+    assert_eq!(count(&reader.db), 1);
+    drop(reader);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "store::tests::live_read_only_snapshot_writer_fixture",
+        ])
+        .env("KACHE_TEST_LIVE_INDEX", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "writer failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(count(&snapshot), 1, "the reader keeps its snapshot");
+    snapshot.commit().unwrap();
+    assert_eq!(count(&owner.db), 2, "the writer's commit is visible");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture for live_read_only_open_preserves_a_snapshot_across_a_writer_exit"]
+fn live_read_only_snapshot_writer_fixture() {
+    let root = PathBuf::from(std::env::var_os("KACHE_TEST_LIVE_INDEX").expect("fixture root"));
+    let writer = Store::open(test_config(&root)).unwrap();
+    writer
+        .db
+        .execute("INSERT INTO lock_test VALUES (2)", [])
+        .unwrap();
+}
+
+#[test]
+fn external_read_only_open_still_accepts_a_rollback_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    {
+        let owner = Store::open(&config).unwrap();
+        ro_put(&owner, src.path(), "k", b"bytes");
+        let mode: String = owner
+            .db
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    }
+    // The writer can leave side files behind after switching journal modes.
+    for suffix in ["-wal", "-shm"] {
+        let side = index_sidecar_path(&config.index_db_path(), suffix);
+        if side.is_file() {
+            fs::remove_file(side).unwrap();
+        }
+    }
+    assert!(Store::open_live_read_only(&config).is_err());
+    let external = Store::open_read_only(&config).unwrap();
+    assert!(external.contains("k"));
+}
+
 #[test]
 fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -15665,7 +17315,7 @@ fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
         let owner = Store::open(&config).unwrap();
         ro_put(&owner, src.path(), "k", b"bytes");
     }
-    // The owner has gone: its index has no live -wal and -shm.
+    // Its -wal and -shm are gone.
     for side in ["index.db-wal", "index.db-shm"] {
         let _ = fs::remove_file(dir.path().join(side));
     }
@@ -15679,6 +17329,21 @@ fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
         ro_tree_snapshot(dir.path()),
         before,
         "the refusal created nothing"
+    );
+
+    // Side files without an index: refused by name, and no index created.
+    let orphan = tempfile::tempdir().unwrap();
+    for side in ["index.db-wal", "index.db-shm"] {
+        fs::write(orphan.path().join(side), b"").unwrap();
+    }
+    let err = Store::open_read_only(test_config(orphan.path()))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("no index at"), "{err}");
+    assert!(
+        !orphan.path().join("index.db").exists(),
+        "no index is created"
     );
 }
 
@@ -15782,7 +17447,7 @@ fn read_only_maintenance_preserves_files_and_registered_incremental_directories(
     let before = ro_tree_snapshot(dir.path());
     let ro = Store::open_read_only(&config).unwrap();
 
-    assert!(ro.clean_registered_incremental_dirs().is_err());
+    assert!(ro.clean_registered_incremental_dirs(|_| Some(())).is_err());
     assert_eq!(fs::read(&state).unwrap(), b"incremental state");
     let registry_count: i64 = owner
         .db
@@ -16044,7 +17709,7 @@ fn eviction_horizon_public_api_reads_existing_observations_without_writes() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let owner = Store::open(&config).unwrap();
-    owner.db.execute("INSERT INTO eviction_tombstones(cache_key,evicted_at,policy,size,hit_count,idle_hours,compile_time_ms,demanded_at,shadow_policy,shadow_would_evict) VALUES ('old',datetime(100,'unixepoch'),'lru',1073741824,0,0,900,datetime(150,'unixepoch'),'value-density',1)",[]).unwrap();
+    owner.db.execute("INSERT INTO eviction_tombstones(cache_key,evicted_at,policy,size,hit_count,idle_hours,compile_time_ms,demanded_at,shadow_policy,shadow_would_evict) VALUES ('old',datetime(100,'unixepoch'),'size-pressure-first-hit',1073741824,0,0,900,datetime(150,'unixepoch'),'value-density',1)",[]).unwrap();
     let reader = Store::open_read_only(&config).unwrap();
     let changes = reader.db.total_changes();
     let report = reader.eviction_horizon_evidence(200, 100).unwrap();
@@ -16090,6 +17755,7 @@ fn an_index_from_before_the_header_scan_memo_gains_its_table() {
                     mtime_ns: 1,
                     ctime_ns: 1,
                     inode: 1,
+                    refs_id: None,
                 },
                 content: "header-content".into(),
                 mapped: String::new(),
@@ -16404,4 +18070,375 @@ fn parallel_retainer_probes_answer_in_the_order_asked() {
     // no last-reference blob.
     assert_eq!(super::probe_external_retainers(&paths[..8]), expected[..8]);
     assert!(super::probe_external_retainers(&[]).is_empty());
+}
+
+/// The index and its two sidecars inside `dir`.
+fn index_open_probe_paths(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        dir.join("index.db"),
+        dir.join("index.db-wal"),
+        dir.join("index.db-shm"),
+    )
+}
+
+/// A probe and whether it works by opening the files.
+type IndexOpenProbe = (fn(&Path) -> Option<String>, bool);
+
+/// Every probe, on every platform that can build it. The opening probe is
+/// what non-Unix platforms use, and it is tested everywhere.
+fn index_open_probes() -> Vec<IndexOpenProbe> {
+    vec![
+        #[cfg(unix)]
+        (super::index_open_os_error, false),
+        (super::index_open_os_error_by_opening, true),
+    ]
+}
+
+/// What a probe must say about `path` when it is a directory. A directory
+/// in place of a file is the portable way to break the index: no platform
+/// accepts it, root included, and it is never reported as missing. The Unix
+/// probe names the kind of file. The opening probe passes on the error of
+/// the failed open.
+fn assert_index_open_probe_reports_directory(found: &str, path: &Path, opens: bool) {
+    let prefix = format!("opening {} read/write: ", path.display());
+    assert!(found.starts_with(&prefix), "found = {found}");
+    if opens {
+        assert!(found.contains("os error"), "found = {found}");
+    } else {
+        assert_eq!(found, format!("{prefix}not a regular file"));
+    }
+}
+
+#[test]
+fn index_open_os_error_names_an_unopenable_index() {
+    for (probe, opens) in index_open_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, _, _) = index_open_probe_paths(dir.path());
+        std::fs::create_dir(&index).unwrap();
+
+        let found = probe(&index).expect("a directory is not an index");
+        assert_index_open_probe_reports_directory(&found, &index, opens);
+    }
+}
+
+#[test]
+fn index_open_os_error_names_the_failing_sidecar() {
+    for (probe, opens) in index_open_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, wal, shm) = index_open_probe_paths(dir.path());
+        std::fs::write(&index, b"").unwrap();
+        std::fs::create_dir(&wal).unwrap();
+
+        let found = probe(&index).expect("the wal is a directory");
+        assert_index_open_probe_reports_directory(&found, &wal, opens);
+
+        std::fs::remove_dir(&wal).unwrap();
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::create_dir(&shm).unwrap();
+
+        let found = probe(&index).expect("the shm is a directory");
+        assert_index_open_probe_reports_directory(&found, &shm, opens);
+    }
+}
+
+#[test]
+fn index_open_os_error_is_silent_for_missing_and_healthy_files() {
+    for (probe, opens) in index_open_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, wal, shm) = index_open_probe_paths(dir.path());
+        assert_eq!(probe(&index), None, "all missing, opens = {opens}");
+
+        for path in [&index, &wal, &shm] {
+            std::fs::write(path, b"kept").unwrap();
+        }
+        assert_eq!(probe(&index), None, "all usable, opens = {opens}");
+        for path in [&index, &wal, &shm] {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                b"kept",
+                "the probe never writes"
+            );
+        }
+    }
+}
+
+/// A path the Unix probe cannot even examine is reported with that error:
+/// here the index's parent is a regular file.
+#[cfg(unix)]
+#[test]
+fn index_open_os_error_names_a_path_it_cannot_examine() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"").unwrap();
+    let index = blocker.join("index.db");
+
+    let found = super::index_open_os_error(&index).expect("the parent is a file");
+    let prefix = format!("opening {} read/write: ", index.display());
+    assert!(found.starts_with(&prefix), "found = {found}");
+    assert!(found.contains("os error"), "found = {found}");
+}
+
+#[test]
+fn index_open_failure_context_adds_the_os_error_only_when_there_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, _, _) = index_open_probe_paths(dir.path());
+    let plain = format!("opening index database {}", index.display());
+    assert_eq!(super::index_open_failure_context(&index), plain);
+
+    std::fs::create_dir(&index).unwrap();
+    #[cfg(unix)]
+    let os_error = super::index_open_os_error(&index).unwrap();
+    #[cfg(not(unix))]
+    let os_error = super::index_open_os_error_by_opening(&index).unwrap();
+    assert_eq!(
+        super::index_open_failure_context(&index),
+        format!("{plain} (a direct check reports: {os_error})")
+    );
+}
+
+#[test]
+fn store_open_failure_names_the_os_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let index = config.index_db_path();
+    std::fs::create_dir(&index).unwrap();
+
+    let err = match Store::open_with_options(&config, StoreOptions::from_env(|_| None)) {
+        Ok(_) => panic!("a directory is not an index"),
+        Err(err) => err,
+    };
+    let text = format!("{err:#}");
+    // Spelled out here, so the text does not depend on the probe under test.
+    let expected = format!(
+        "opening index database {index} (a direct check reports: opening {index} read/write: ",
+        index = index.display()
+    );
+    assert!(text.starts_with(&expected), "text = {text}");
+}
+
+/// Whether a mode of 000 keeps this process out of a file. It does not for
+/// root, so the tests that depend on it return early there.
+#[cfg(unix)]
+fn mode_000_denies_access(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = dir.join("mode-000-scratch");
+    std::fs::write(&scratch, b"").unwrap();
+    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&scratch)
+        .is_err()
+}
+
+#[cfg(unix)]
+#[test]
+fn index_open_os_error_names_an_index_the_process_may_not_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    if !mode_000_denies_access(dir.path()) {
+        return;
+    }
+    let (index, _, _) = index_open_probe_paths(dir.path());
+    std::fs::write(&index, b"").unwrap();
+    let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+    // Unreadable and unwritable, read-only, then write-only.
+    for mode in [0o000, 0o400, 0o200] {
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            super::index_open_os_error(&index),
+            Some(format!("opening {} read/write: {denied}", index.display())),
+            "mode {mode:o}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn index_open_os_error_names_a_sidecar_the_process_may_not_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    if !mode_000_denies_access(dir.path()) {
+        return;
+    }
+    let (index, wal, _) = index_open_probe_paths(dir.path());
+    std::fs::write(&index, b"").unwrap();
+    std::fs::write(&wal, b"").unwrap();
+    std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+    assert_eq!(
+        super::index_open_os_error(&index),
+        Some(format!("opening {} read/write: {denied}", wal.display()))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn index_dir_open_os_error_names_a_directory_that_cannot_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(super::index_dir_open_os_error(dir.path()), None);
+
+    let missing = dir.path().join("missing");
+    let found = super::index_dir_open_os_error(&missing).expect("no such directory");
+    let prefix = format!("opening {}: ", missing.display());
+    assert!(found.starts_with(&prefix), "found = {found}");
+    assert!(found.contains("os error"), "found = {found}");
+}
+
+#[cfg(unix)]
+#[test]
+fn index_open_os_error_checks_the_directory_when_the_files_look_fine() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let (index, _, _) = index_open_probe_paths(&missing);
+
+    let found = super::index_open_os_error(&index).expect("the directory is missing");
+    assert_eq!(
+        Some(found),
+        super::index_dir_open_os_error(&missing),
+        "the directory check supplies the answer"
+    );
+    // A bare file name has no directory to name.
+    assert_eq!(
+        super::index_open_os_error(Path::new("kache-no-such-index.db")),
+        None
+    );
+}
+
+/// Ask for a write lock on the whole file without waiting. `false` means
+/// another process holds a lock that conflicts.
+#[cfg(unix)]
+// The lock type constants are `c_short` on some platforms and `c_int` on others.
+#[allow(clippy::unnecessary_cast)]
+fn try_fcntl_write_lock(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `flock` is plain integers, and zero means "from the start of the
+    // file to its end" for the fields not set below.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    // SAFETY: the descriptor is open and `lock` outlives the call.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) == 0 }
+}
+
+/// The daemon holds the index open and opens more connections to it. A probe
+/// that opened and closed the index would drop the `fcntl` locks of all of
+/// them, and another process could then write inside their transactions.
+#[cfg(unix)]
+#[test]
+fn index_open_os_error_keeps_the_locks_this_process_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, _, _) = index_open_probe_paths(dir.path());
+    std::fs::write(&index, b"").unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&index)
+        .unwrap();
+    assert!(try_fcntl_write_lock(&holder), "the test takes the lock");
+
+    assert_eq!(super::index_open_os_error(&index), None);
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::index_open_probe_lock_child_fixture",
+            "--ignored",
+        ])
+        .env("KACHE_TEST_INDEX_PROBE_LOCK_ROOT", dir.path())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                assert!(status.success(), "lock fixture failed: {status}");
+                break;
+            }
+            None if std::time::Instant::now() >= deadline => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("lock fixture did not finish");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("lock-result")).unwrap(),
+        "refused",
+        "the probe must leave this process's lock on the index in place"
+    );
+    drop(holder);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess fixture for index_open_os_error_keeps_the_locks_this_process_holds"]
+fn index_open_probe_lock_child_fixture() {
+    let root =
+        PathBuf::from(std::env::var_os("KACHE_TEST_INDEX_PROBE_LOCK_ROOT").expect("fixture root"));
+    let (index, _, _) = index_open_probe_paths(&root);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&index)
+        .unwrap();
+    let result = if try_fcntl_write_lock(&file) {
+        "acquired"
+    } else {
+        "refused"
+    };
+    std::fs::write(root.join("lock-result"), result).unwrap();
+}
+
+#[test]
+fn store_put_times_each_part_of_a_new_entry() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(cache_dir.path());
+    config.deferred_durability = false;
+    let store = Store::open(&config).unwrap();
+    let output_file = cache_dir.path().join("output.rlib");
+    std::fs::write(
+        &output_file,
+        b"store-put-part-timings-unique-bytes".repeat(64),
+    )
+    .unwrap();
+
+    let put = store
+        .put(
+            "timed_key",
+            "timedlib",
+            &["lib".to_string()],
+            &[],
+            "host",
+            "dev",
+            &[(output_file, "libtimed.rlib".to_string())],
+            "",
+            "",
+        )
+        .unwrap();
+
+    assert_eq!(put.new_blobs, 1);
+    for (part, time) in [
+        ("stage", put.stage),
+        ("hash", put.hash),
+        ("publish", put.publish),
+        ("index", put.index),
+        ("lock_wait", put.lock_wait),
+        ("durability", put.durability),
+    ] {
+        assert!(time > Duration::ZERO, "{part} was not timed: {put:?}");
+    }
+}
+
+#[test]
+fn a_put_part_charges_index_lock_waits_to_lock_wait_only() {
+    let mut part = Duration::ZERO;
+    let mut lock_wait = Duration::from_millis(1);
+    let timed = PutPart::start();
+    charge_writer_lock_wait(Duration::from_secs(60));
+    timed.end(&mut part, &mut lock_wait);
+    assert_eq!(lock_wait, Duration::from_millis(60_001));
+    assert!(part < Duration::from_secs(60), "{part:?}");
 }

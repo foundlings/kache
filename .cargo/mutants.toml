@@ -310,6 +310,11 @@ exclude_re = [
     # `dyld_vars` parser stays in scope; Test (macOS) runs the wrappers.
     "crates/kache-client/src/dyld_env.rs:.*restore_dyld_env",
     "crates/kache-client/src/dyld_env.rs:.*own_procargs",
+    # Mutation testing only runs on Linux, where apply_for returns early and
+    # does nothing. Replacing it with an empty function behaves the same way,
+    # so no Linux test can catch that change. The tests that check it sets
+    # DYLD_FALLBACK_LIBRARY_PATH run in the macOS CI job instead.
+    "src/toolchain_dylib\\.rs:.*replace apply_for with \\(\\)$",
     # touch uses two disjoint kernel flags. XOR and OR produce the same mask;
     # symlink and FIFO tests exercise the meaningful removal of either flag.
     "crates/kache-ipc/src/execution/workspace.rs:.*replace \\| with \\^ in touch$",
@@ -405,7 +410,8 @@ exclude_re = [
     "delete ! in run_monitor",
     # `scheduler/pressure.rs` asks the OS how short memory is: each
     # `read_level` is compiled for one platform and reads live kernel state
-    # (a sysctl on macOS, `/proc` on Linux, nothing elsewhere) that no test
+    # (a sysctl on macOS, `/proc` on Linux, `GlobalMemoryStatusEx` on Windows,
+    # nothing elsewhere) that no test
     # can set, so a replaced body is unobservable here. The choice among
     # readings, `level_from`, the parsers and the ceiling stay in scope and
     # are tested with fixed inputs.
@@ -469,6 +475,11 @@ exclude_re = [
     # `#[cfg(windows)]`, never compiled in this Linux lane, so a mutant
     # inside it changes nothing that runs here.
     "delete ! in fsync_published_blob",
+    # `SourceHandle::held` has two cfg-selected bodies. The Windows body, the
+    # only one that holds anything, is not compiled in this lane, and the
+    # other body already returns None. The Windows test job covers the
+    # share-mode open.
+    "replace SourceHandle::held -> Option<Self> with",
     # The Windows sender of a cc hand-off is `#[cfg(windows)]` and never built
     # here. The Unix sender next to it stays in scope and is tested against a
     # stalled daemon, a complete reply and an early close.
@@ -579,5 +590,14 @@ exclude_re = [
     # Windows startup releases its inherited cwd; native compiler acceptance
     # checks directory removal while the daemon stays alive.
     "release_daemon_working_directory",
+    # The Windows host-config adapter reads %ProgramData% and warns once about
+    # the legacy path. Linux does not compile it; the choice it makes,
+    # `windows_host_config_location`, and `program_data_host_config_path` stay
+    # in scope with Linux-runnable tests.
+    "windows_default_host_config_path",
+    # Linux cannot call LockFileEx or UnlockFileEx. The Windows job verifies
+    # both offsets against old whole-file locks and unlocks a single byte
+    # with both handles still open. Flag selection and error handling run here.
+    "^src/target_use/guard\\.rs:\\d+:\\d+: replace platform::win32_range -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)$",
 
 ]

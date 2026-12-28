@@ -166,6 +166,7 @@ fn cargo_build_with_env(
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TERM_COLOR", "never")
         .env("KACHE_CACHE_EXECUTABLES", "1")
@@ -926,10 +927,11 @@ edition = "2021"
         "[build]\nrustc-wrapper = \"kache-test-missing-wrapper\"\n",
     )
     .unwrap();
-    let clean = Command::new("cargo")
+    let clean = common::plain_cargo()
         .args(["clean", "--package", "extra-input-warm-target"])
         .current_dir(bootstrap_project.path())
         .env("CARGO_TARGET_DIR", bootstrap_target.path())
+        .env("CARGO_BUILD_BUILD_DIR", bootstrap_target.path())
         .env_remove("RUSTC_WRAPPER")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")

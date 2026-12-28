@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod build_path;
+#[cfg(target_os = "linux")]
+mod overflow;
 use build_path::LogLock;
 pub(crate) use build_path::{lock_for_build, recent_events_for_build};
 
@@ -146,7 +148,19 @@ fn append_log_line(event_log_path: &Path, line: String, lock_mode: LogLock) -> R
     }
 
     let lock = open_log_lock(event_log_path).context("opening event log lock")?;
-    lock_mode.exclusive(&lock).context("locking event log")?;
+    if let Err(error) = lock_mode.exclusive(&lock) {
+        #[cfg(target_os = "linux")]
+        if let (LogLock::BuildEvent, Some(std::io::ErrorKind::WouldBlock)) = (
+            lock_mode,
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+        ) && overflow::publish(event_log_path, &line)?
+        {
+            return Ok(());
+        }
+        return Err(error.context("locking event log"));
+    }
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -206,7 +220,7 @@ pub(crate) fn log_event_for_build(event_log_path: &Path, event: &BuildEvent) -> 
     append_log_line(
         event_log_path,
         serde_json::to_string(event).context("serializing event")?,
-        LogLock::Build,
+        LogLock::BuildEvent,
     )
 }
 
@@ -1340,6 +1354,10 @@ pub struct EventStats {
     pub total_elapsed_ms: u64,
     pub hit_elapsed_ms: u64,
     pub miss_elapsed_ms: u64,
+    /// Wrapper time of pass-through, skipped and failed runs that waited for
+    /// the scheduler. A skip with a key and a reason is a miss (see
+    /// [`cache_outcome`]), so it stays out.
+    pub waited_other_elapsed_ms: u64,
     pub hit_compile_time_ms: u64,
     pub miss_compile_time_ms: u64,
     pub total_key_ms: u64,
@@ -1354,8 +1372,9 @@ pub struct EventStats {
     /// Sampled verifications that disagreed with the pre-pass. See
     /// [`BuildEvent::prediction_mismatches`].
     pub total_prediction_mismatches: u64,
-    /// Scheduler waits, kept apart so a saturated pool and a shared flight
-    /// stay distinguishable.
+    /// Scheduler waits of every event, pass-through, skipped and failed ones
+    /// included, kept apart so a saturated pool and a shared flight stay
+    /// distinguishable.
     pub total_flight_wait_ms: u64,
     pub total_permit_wait_ms: u64,
     pub longest_scheduler_wait: Option<kache_core::scheduler::SchedulerWait>,
@@ -1406,10 +1425,31 @@ pub fn compute_stats(events: &[BuildEvent]) -> EventStats {
     compute_stats_onto(EventStats::default(), events)
 }
 
+/// A keyed skip records a completed compile whose output kache declined to
+/// store. It counts as a miss while the raw event retains the skip reason.
+pub(crate) fn cache_outcome(event: &BuildEvent) -> EventResult {
+    if event.result == EventResult::Skipped
+        && !event.cache_key.is_empty()
+        && !event.skip_reason.is_empty()
+    {
+        EventResult::Miss
+    } else {
+        event.result
+    }
+}
+
+pub(crate) fn miss_compile_ms(event: &BuildEvent) -> u64 {
+    if event.compile_time_ms > 0 {
+        event.compile_time_ms
+    } else {
+        event.elapsed_ms
+    }
+}
+
 /// [`compute_stats`], adding `events` to `stats`.
 pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> EventStats {
     for event in events {
-        match event.result {
+        match cache_outcome(event) {
             EventResult::LocalHit => {
                 stats.local_hits += 1;
                 if event.readonly_store {
@@ -1431,23 +1471,22 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
             EventResult::Dup => {
                 stats.dups += 1;
                 stats.miss_elapsed_ms += event.elapsed_ms;
-                stats.miss_compile_time_ms += if event.compile_time_ms > 0 {
-                    event.compile_time_ms
-                } else {
-                    event.elapsed_ms
-                };
+                stats.miss_compile_time_ms += miss_compile_ms(event);
             }
             EventResult::Miss => {
                 stats.misses += 1;
                 stats.miss_elapsed_ms += event.elapsed_ms;
-                stats.miss_compile_time_ms += if event.compile_time_ms > 0 {
-                    event.compile_time_ms
-                } else {
-                    event.elapsed_ms
-                };
+                stats.miss_compile_time_ms += miss_compile_ms(event);
             }
-            EventResult::Error => stats.errors += 1,
-            EventResult::Passthrough | EventResult::Skipped => continue,
+            EventResult::Error => {
+                stats.errors += 1;
+                add_waited_other_elapsed(&mut stats, event);
+            }
+            EventResult::Passthrough | EventResult::Skipped => {
+                add_waited_other_elapsed(&mut stats, event);
+                add_scheduler_waits(&mut stats, event);
+                continue;
+            }
         }
         // Counted on top of the outcome above, not instead of it: the compile
         // is a real miss, and this says it will be one again next build (#629).
@@ -1468,21 +1507,7 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
         stats.total_dep_info_ms += event.dep_info_ms;
         stats.total_dep_info_runs += u64::from(event.dep_info_runs);
         stats.total_prediction_mismatches += u64::from(event.prediction_mismatches);
-        stats.total_flight_wait_ms += event.flight_wait_ms;
-        stats.total_permit_wait_ms += event.permit_wait_ms;
-        if event.wait_ms()
-            > stats
-                .longest_scheduler_wait
-                .as_ref()
-                .map_or(0, |wait| wait.elapsed_ms())
-        {
-            stats.longest_scheduler_wait = Some(kache_core::scheduler::SchedulerWait {
-                crate_name: event.crate_name.clone(),
-                flight_wait_ms: event.flight_wait_ms,
-                permit_wait_ms: event.permit_wait_ms,
-                decisions: event.scheduler_decisions.clone(),
-            });
-        }
+        add_scheduler_waits(&mut stats, event);
         stats.total_unattributed_ms += event.unattributed_ms();
         stats.store_output_blobs += event.store_output_blobs;
         stats.store_duplicate_blobs += event.store_duplicate_blobs;
@@ -1504,6 +1529,34 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
     }
 
     stats
+}
+
+/// Add a run's flight and permit waits to the totals and keep the longest as
+/// the example.
+fn add_scheduler_waits(stats: &mut EventStats, event: &BuildEvent) {
+    stats.total_flight_wait_ms += event.flight_wait_ms;
+    stats.total_permit_wait_ms += event.permit_wait_ms;
+    if event.wait_ms()
+        > stats
+            .longest_scheduler_wait
+            .as_ref()
+            .map_or(0, |wait| wait.elapsed_ms())
+    {
+        stats.longest_scheduler_wait = Some(kache_core::scheduler::SchedulerWait {
+            crate_name: event.crate_name.clone(),
+            flight_wait_ms: event.flight_wait_ms,
+            permit_wait_ms: event.permit_wait_ms,
+            decisions: event.scheduler_decisions.clone(),
+        });
+    }
+}
+
+/// Count the wrapper time of a run outside the hit and miss times when it
+/// waited, so a share of tracked wrapper time holds every wait it divides.
+fn add_waited_other_elapsed(stats: &mut EventStats, event: &BuildEvent) {
+    if event.wait_ms() > 0 {
+        stats.waited_other_elapsed_ms += event.elapsed_ms;
+    }
 }
 
 #[cfg(test)]
@@ -1607,6 +1660,7 @@ mod tests {
             root: "/work/tree".to_string(),
             version: "1.0.210".to_string(),
             session_id: String::new(),
+            cargo_command: None,
             demands: Vec::new(),
             result: EventResult::LocalHit,
             elapsed_ms: 2,
@@ -1656,6 +1710,15 @@ mod tests {
             skip_reason: String::new(),
             store_error: String::new(),
             store_handed_off: false,
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            store_stage_ms: 0,
+            store_hash_ms: 0,
+            store_publish_ms: 0,
+            store_index_ms: 0,
+            store_lock_wait_ms: 0,
+            store_durability_ms: 0,
+            post_store_ms: 0,
             incremental_seed: String::new(),
             incremental_seed_attempt: String::new(),
             daemon_store_ms: 0,
@@ -1668,6 +1731,7 @@ mod tests {
             key_diff: Vec::new(),
             key_externs: Default::default(),
             key_env_deps: None,
+            path_tainted_fields: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),
@@ -1842,10 +1906,12 @@ mod tests {
         assert_eq!(stats.total_dep_info_runs, 2);
         // Deliberately different from the run counts above, so a total that
         // sums the wrong field fails. Cacheable outcomes only: the
-        // passthrough's 100 must stay out.
+        // passthrough's 100s stay out of every phase total except the
+        // scheduler waits.
         assert_eq!(stats.total_prediction_mismatches, 5);
-        assert_eq!(stats.total_flight_wait_ms, 7);
-        assert_eq!(stats.total_permit_wait_ms, 11);
+        assert_eq!(stats.total_flight_wait_ms, 107);
+        assert_eq!(stats.total_permit_wait_ms, 111);
+        assert_eq!(stats.waited_other_elapsed_ms, 1000);
         assert_eq!(stats.total_unattributed_ms, 47);
     }
 
@@ -2026,6 +2092,64 @@ mod tests {
 
         let own = serde_json::to_value(&events[0]).unwrap();
         assert!(own.get("readonly_store").is_none(), "{own}");
+    }
+
+    /// Schema 30: the store parts are zero on every event that stored
+    /// nothing, so they stay off its line.
+    #[test]
+    fn store_part_times_are_written_only_when_measured() {
+        let mut event = BuildEvent::new_for_test("a", EventResult::Miss);
+        let fields = [
+            "store_prepare_ms",
+            "debug_bundle_ms",
+            "store_stage_ms",
+            "store_hash_ms",
+            "store_publish_ms",
+            "store_index_ms",
+            "store_lock_wait_ms",
+            "store_durability_ms",
+            "post_store_ms",
+        ];
+        let unmeasured = serde_json::to_value(&event).unwrap();
+        for field in fields {
+            assert!(unmeasured.get(field).is_none(), "{field}: {unmeasured}");
+        }
+        event.store_prepare_ms = 1;
+        event.debug_bundle_ms = 2;
+        event.store_stage_ms = 3;
+        event.store_hash_ms = 4;
+        event.store_publish_ms = 5;
+        event.store_index_ms = 6;
+        event.store_lock_wait_ms = 7;
+        event.store_durability_ms = 8;
+        event.post_store_ms = 9;
+        let measured = serde_json::to_value(&event).unwrap();
+        for (field, value) in fields.into_iter().zip(1..) {
+            assert_eq!(measured[field], value, "{field}: {measured}");
+        }
+    }
+
+    /// Schema 31: the checkout-path fields read back, and stay off the line
+    /// of a key that holds none. Older lines do not have them.
+    #[test]
+    fn path_tainted_fields_are_optional_on_the_wire() {
+        let older = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"a",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30}"#;
+        let mut event: BuildEvent = serde_json::from_str(older).unwrap();
+        assert!(event.path_tainted_fields.is_empty());
+        let written = serde_json::to_value(&event).unwrap();
+        assert!(written.get("path_tainted_fields").is_none(), "{written}");
+
+        event
+            .path_tainted_fields
+            .insert("args".to_string(), vec!["cwd".to_string()]);
+        let written = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            written["path_tainted_fields"],
+            serde_json::json!({"args": ["cwd"]})
+        );
+        let read: BuildEvent = serde_json::from_value(written).unwrap();
+        assert_eq!(read.path_tainted_fields, event.path_tainted_fields);
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it
@@ -2923,6 +3047,10 @@ mod tests {
 
     #[test]
     fn test_compute_stats() {
+        let mut declined = test_event("f", EventResult::Skipped, 21, 0, 0, "k5");
+        declined.skip_reason = "admission-threshold".into();
+        let mut keyless = test_event("keyless", EventResult::Skipped, 80, 70, 0, "");
+        keyless.skip_reason = "missing-dep-info".into();
         let events = vec![
             test_event("a", EventResult::LocalHit, 10, 300, 100, "k1"),
             test_event("b", EventResult::PrefetchHit, 5, 250, 150, "k1b"),
@@ -2930,7 +3058,9 @@ mod tests {
             test_event("dup", EventResult::Dup, 700, 650, 400, "kdup"),
             test_event("d", EventResult::Miss, 1000, 950, 500, "k3"),
             test_event("e", EventResult::Error, 5, 0, 0, "k4"),
-            test_event("f", EventResult::Skipped, 0, 0, 0, "k5"),
+            declined,
+            keyless,
+            test_event("legacy", EventResult::Skipped, 45, 40, 0, "k6"),
             test_event("g", EventResult::Passthrough, 25, 0, 0, ""),
         ];
 
@@ -2939,14 +3069,15 @@ mod tests {
         assert_eq!(stats.prefetch_hits, 1);
         assert_eq!(stats.remote_hits, 1);
         assert_eq!(stats.dups, 1);
-        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.misses, 2);
         assert_eq!(stats.errors, 1);
         assert_eq!(stats.total_size, 1350);
-        assert_eq!(stats.total_elapsed_ms, 1770);
+        assert_eq!(stats.total_elapsed_ms, 1791);
         assert_eq!(stats.hit_elapsed_ms, 65);
-        assert_eq!(stats.miss_elapsed_ms, 1700);
+        assert_eq!(stats.miss_elapsed_ms, 1721);
         assert_eq!(stats.hit_compile_time_ms, 1450);
-        assert_eq!(stats.miss_compile_time_ms, 1600);
+        assert_eq!(stats.miss_compile_time_ms, 1621);
+        assert_eq!(stats.waited_other_elapsed_ms, 0);
     }
 
     #[test]
@@ -3562,6 +3693,51 @@ mod tests {
             actual_polled.last()
         );
     }
+
+    #[test]
+    fn compute_stats_counts_the_scheduler_waits_of_passthrough_skipped_and_failed_runs() {
+        // Distinct powers of two per field: a dropped or doubled event changes each sum it enters.
+        let mut passthrough = BuildEvent::new_for_test("seed", EventResult::Passthrough);
+        passthrough.passthrough_reason = "adaptive seed".into();
+        passthrough.elapsed_ms = 64;
+        passthrough.flight_wait_ms = 1;
+        passthrough.permit_wait_ms = 128;
+        let mut keyless = BuildEvent::new_for_test("keyless", EventResult::Skipped);
+        keyless.elapsed_ms = 128;
+        keyless.flight_wait_ms = 2;
+        keyless.permit_wait_ms = 16;
+        // A keyed skip is already a miss: counted once, as a miss.
+        let mut keyed = test_event("keyed", EventResult::Skipped, 256, 0, 0, "k");
+        keyed.skip_reason = "admission-threshold".into();
+        keyed.flight_wait_ms = 4;
+        keyed.permit_wait_ms = 32;
+        // A compile that waited, then failed: its time is outside hit and miss time.
+        let mut failed = BuildEvent::new_for_test("failed", EventResult::Error);
+        failed.elapsed_ms = 512;
+        failed.permit_wait_ms = 64;
+        // A pass-through that took no permit stays out of the waited time.
+        let mut idle = BuildEvent::new_for_test("idle", EventResult::Passthrough);
+        idle.elapsed_ms = 1024;
+
+        let idle_clone = idle.clone();
+        let stats = compute_stats(&[passthrough, keyless, keyed, failed, idle]);
+        assert_eq!(stats.total_flight_wait_ms, 7);
+        assert_eq!(stats.total_permit_wait_ms, 240);
+        assert_eq!(stats.waited_other_elapsed_ms, 704);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.miss_elapsed_ms, 256);
+        assert_eq!(stats.total_elapsed_ms, 768);
+        assert_eq!(stats.longest_scheduler_wait.unwrap().crate_name, "seed");
+
+        // A pass-through that took no permit has no longest wait.
+        assert!(
+            compute_stats(&[idle_clone])
+                .longest_scheduler_wait
+                .is_none()
+        );
+    }
+
     #[test]
     fn stats_keep_the_longest_wait_and_its_original_decisions_across_segments() {
         use kache_protocol::{SchedulerDecision, SchedulerOutcome, SchedulerPhase};

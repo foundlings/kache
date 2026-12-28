@@ -298,22 +298,64 @@ pub(crate) fn profiles(target_dir: &Path) -> Vec<PathBuf> {
     profiles
 }
 
+/// The target directories directly inside `target_dir` that kache armed on
+/// their own, as a build with `CARGO_TARGET_DIR=target/wasm` leaves. Their
+/// units go by their own record: judging or arming them by the outer one too
+/// would hide the reads the other goes by.
+fn nested_targets(cache_dir: &Path, target_dir: &Path) -> Vec<PathBuf> {
+    subdirectories(target_dir)
+        .into_iter()
+        .filter(|dir| read_armed(&armed_record(cache_dir, dir)).is_some())
+        .collect()
+}
+
+/// The [`profiles`] of `target_dir` that go by its own record: all but those
+/// of its [`nested_targets`].
+fn own_profiles(cache_dir: &Path, target_dir: &Path) -> Vec<PathBuf> {
+    let nested = nested_targets(cache_dir, target_dir);
+    profiles(target_dir)
+        .into_iter()
+        .filter(|profile| !nested.iter().any(|dir| profile.parent() == Some(dir)))
+        .collect()
+}
+
+/// Whether a profile of `target_dir` links part of its layout to another
+/// directory. Other targets may build there, and this target's locks do not
+/// cover them, so nothing in it may be removed.
+pub(crate) fn links_elsewhere(target_dir: &Path) -> bool {
+    profiles(target_dir).iter().any(|profile| {
+        [".fingerprint", "build", "deps", "examples"]
+            .iter()
+            .any(|dir| profile.join(dir).is_symlink())
+    })
+}
+
 /// Since when no build has used `target_dir`, as kache has watched it: the
 /// moment [`watch`] or [`prune`] last armed it, when no unit's fingerprint has
 /// been read or written since. Cargo reads the fingerprint of every unit a
 /// build uses, even one that compiles nothing. `None` when it was never
-/// armed, holds no unit, or a unit was used since. Reads only.
+/// armed, holds no unit, or a unit was used since. A target directory inside
+/// it counts by its own arming, and the latest one is returned. Reads only.
 pub(crate) fn unused_since(cache_dir: &Path, target_dir: &Path) -> Option<SystemTime> {
     let armed = read_armed(&armed_record(cache_dir, target_dir))?;
-    let units: Vec<Unit> = profiles(target_dir)
+    let mut found = false;
+    let mut since = armed;
+    for nested in nested_targets(cache_dir, target_dir) {
+        if !profiles(&nested).is_empty() {
+            since = since.max(unused_since(cache_dir, &nested)?);
+            found = true;
+        }
+    }
+    for unit in own_profiles(cache_dir, target_dir)
         .iter()
         .flat_map(|profile| units(profile))
-        .collect();
-    let unused = !units.is_empty()
-        && !units
-            .iter()
-            .any(|unit| used_since(&unit.fingerprint(), armed));
-    unused.then_some(armed)
+    {
+        if used_since(&unit.fingerprint(), armed) {
+            return None;
+        }
+        found = true;
+    }
+    found.then_some(since)
 }
 
 /// Watch `target_dir` so a later [`unused_since`] shows whether a build used
@@ -345,7 +387,7 @@ fn watch_with(
     shows_reads: impl FnOnce(&Path) -> std::io::Result<bool>,
     write: impl FnOnce(&Path, SystemTime) -> anyhow::Result<()>,
 ) {
-    let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir) else {
+    let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir, target_dir) else {
         return;
     };
     let record = armed_record(cache_dir, target_dir);
@@ -356,7 +398,7 @@ fn watch_with(
         return;
     }
     let mut held = Vec::new();
-    for profile in profiles(target_dir) {
+    for profile in own_profiles(cache_dir, target_dir) {
         let Some(locks) = hold(&profile) else {
             return;
         };
@@ -371,10 +413,7 @@ fn watch_with(
         }
     }
     if let Err(error) = write(&record, now.max(not_before)) {
-        tracing::debug!(
-            "could not record when {} was armed: {error:#}",
-            target_dir.display()
-        );
+        unrecorded(cache_dir, target_dir, &error);
     }
 }
 
@@ -415,6 +454,19 @@ fn forget_armed(record: &Path) -> bool {
             tracing::debug!("cannot replace {}: {error}", record.display());
             false
         }
+    }
+}
+
+/// After arming `target_dir` without a record of it: a target directory
+/// around it would now judge these units by its own, older record, so that
+/// one goes too.
+fn unrecorded(cache_dir: &Path, target_dir: &Path, error: &anyhow::Error) {
+    tracing::debug!(
+        "could not record when {} was armed: {error:#}",
+        target_dir.display()
+    );
+    if let Some(outer) = target_dir.parent() {
+        forget_armed(&armed_record(cache_dir, outer));
     }
 }
 
@@ -463,7 +515,7 @@ fn prune_with(
     if crate::target_processes::ActivePrograms::default().uses(target_dir) {
         return Pruned::default();
     }
-    let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir) else {
+    let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir, target_dir) else {
         return Pruned::default();
     };
     if !can_arm(
@@ -477,15 +529,21 @@ fn prune_with(
 }
 
 /// Whether this pass may arm `target_dir`, by `shows_reads`. Where reads do
-/// not show, an arming would no longer vouch for anything, so its `record`
-/// is forgotten. A probe that could not run, as on a full volume, says
+/// not show, or arming would hide them from another target that shares its
+/// units, an arming would not vouch for anything, so its `record` is
+/// forgotten. A probe that could not run, as on a full volume, says
 /// nothing about reads: the target waits for the next pass with its record.
 fn can_arm(
     record: &Path,
     target_dir: &Path,
     shows_reads: impl FnOnce(&Path) -> std::io::Result<bool>,
 ) -> bool {
-    match shows_reads(target_dir) {
+    let shows = if links_elsewhere(target_dir) {
+        Ok(false)
+    } else {
+        shows_reads(target_dir)
+    };
+    match shows {
         Ok(true) => true,
         Ok(false) => {
             let _ = std::fs::remove_file(record);
@@ -583,16 +641,15 @@ fn judge_with(
     // held was neither judged nor armed, and with an old record that would
     // not go, nothing was armed: recording now would vouch for units never
     // armed, so the next check tries again.
-    let (pruned, complete) = sweep(target_dir, armed, || forget_armed(&record));
+    let (pruned, complete) = sweep(own_profiles(cache_dir, target_dir), armed, || {
+        forget_armed(&record)
+    });
     if !complete {
         return pruned;
     }
     // On failure no record is left, and the next check arms from scratch.
     if let Err(error) = write(&record, now) {
-        tracing::debug!(
-            "could not record when {} was armed: {error:#}",
-            target_dir.display()
-        );
+        unrecorded(cache_dir, target_dir, &error);
     }
     pruned
 }
@@ -605,7 +662,9 @@ pub(crate) fn preview(
     window: Duration,
     now: SystemTime,
 ) -> Pruned {
-    if crate::target_processes::ActivePrograms::default().uses(target_dir) {
+    if crate::target_processes::ActivePrograms::default().uses(target_dir)
+        || links_elsewhere(target_dir)
+    {
         return Pruned::default();
     }
     let Step::Judge(armed) = step(
@@ -616,7 +675,7 @@ pub(crate) fn preview(
         return Pruned::default();
     };
     let mut unused = Pruned::default();
-    for profile in profiles(target_dir) {
+    for profile in own_profiles(cache_dir, target_dir) {
         let outputs = outputs(&profile);
         for unit in units(&profile) {
             if let Some((_, bytes)) = stale(&unit, &outputs, armed) {
@@ -640,19 +699,20 @@ fn stale(unit: &Unit, outputs: &Outputs, armed: SystemTime) -> Option<(Vec<PathB
     Some((parts, bytes))
 }
 
-/// Hold every profile before removing or re-arming units. A partial pass must
-/// not reset a used unit's access time while keeping the old arming record.
+/// Hold every one of `profiles` before removing or re-arming units. A partial
+/// pass must not reset a used unit's access time while keeping the old arming
+/// record.
 /// `false` when any profile is busy, with every unit left untouched. The
 /// unused units go next; then `before_arming` decides whether the rest are
 /// armed again, and `false` from it leaves them as they are.
 fn sweep(
-    target_dir: &Path,
+    profiles: Vec<PathBuf>,
     armed: Option<SystemTime>,
     before_arming: impl FnOnce() -> bool,
 ) -> (Pruned, bool) {
     let mut pruned = Pruned::default();
     let mut held = Vec::new();
-    for profile in profiles(target_dir) {
+    for profile in profiles {
         let Some(locks) = hold(&profile) else {
             return (pruned, false);
         };
@@ -769,10 +829,12 @@ fn superseded(mut builds: Vec<(String, SystemTime, Unit)>, keep: usize) -> Vec<U
 }
 
 /// Whether superseded executables may be removed from `target_dir`: a
-/// directory Cargo tagged as its own, where no program built there runs.
+/// directory Cargo tagged as its own, with no part linked elsewhere, where no
+/// program built there runs.
 fn may_remove_superseded(target_dir: &Path, keep: usize) -> bool {
     keep > 0
         && crate::tree_stamp::holds_cargo_build_tag(target_dir)
+        && !links_elsewhere(target_dir)
         && !crate::target_processes::ActivePrograms::default().uses(target_dir)
 }
 
@@ -789,7 +851,7 @@ pub(crate) fn prune_superseded(cache_dir: &Path, target_dir: &Path, keep: usize)
     if !may_remove_superseded(target_dir, keep) {
         return pruned;
     }
-    let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir) else {
+    let Ok(Some(_reservation)) = crate::target_use::try_exclusive(cache_dir, target_dir) else {
         return pruned;
     };
     for profile in profiles(target_dir) {
@@ -859,8 +921,21 @@ pub(crate) fn hold(profile: &Path) -> Option<Held> {
     Some(held)
 }
 
+/// Cargo's locks on the profile of `incremental`, the `<profile>/incremental`
+/// directory Cargo passes to rustc, while no build holds one. A directory
+/// with none of [`LOCKS`] beside it is no profile Cargo locks, and is never
+/// held. With a separate build directory, Cargo 1.100 puts only
+/// `.cargo-build-lock` there.
+pub(crate) fn hold_incremental(incremental: &Path) -> Option<Held> {
+    let profile = incremental.parent()?;
+    if !LOCKS.iter().any(|name| profile.join(name).is_file()) {
+        return None;
+    }
+    hold(profile)
+}
+
 /// Remove `parts` in order, stopping at the first failure.
-fn remove(parts: &[PathBuf]) -> std::io::Result<()> {
+pub(crate) fn remove(parts: &[PathBuf]) -> std::io::Result<()> {
     for part in parts {
         let removed = match std::fs::symlink_metadata(part) {
             Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(part),
@@ -882,7 +957,7 @@ pub(crate) fn size(path: &Path) -> u64 {
     }
 }
 
-fn entries(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn entries(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
         .unwrap_or_default();
@@ -1000,7 +1075,7 @@ mod tests {
 
             set_times(&target, ago(40));
             let armed = SystemTime::now() - Duration::from_secs(3);
-            sweep(&target, None, || true);
+            sweep(profiles(&target), None, || true);
             write_armed(&armed_record(cache.path(), &target), armed).unwrap();
             let since = unused_since(cache.path(), &target).unwrap();
             assert!(
@@ -1019,6 +1094,60 @@ mod tests {
                 "read since armed"
             );
         }
+    }
+
+    /// Move `<profile>/<dir>` to a directory outside the target and link it.
+    #[cfg(unix)]
+    fn link_out(profile: &Path, dir: &str, shared: &Path) {
+        std::fs::rename(profile.join(dir), shared).unwrap();
+        std::os::unix::fs::symlink(shared, profile.join(dir)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unused_units_stay_when_part_of_the_profile_is_linked_elsewhere() {
+        for (layout, linked) in [
+            (per_unit_profile as fn(&Path), "build"),
+            (shared_profile, ".fingerprint"),
+            (shared_profile, "deps"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, target) = (dir.path().join("cache"), dir.path().join("target"));
+            let profile = target.join("debug");
+            layout(&profile);
+            set_times(&profile, ago(60));
+            link_out(&profile, linked, &dir.path().join("shared"));
+            let record = armed_record(&cache, &target);
+            write_armed(&record, ago(40)).unwrap();
+            let (window, now) = (Duration::from_secs(30 * DAY), SystemTime::now());
+
+            assert_eq!(preview(&cache, &target, window, now), Pruned::default());
+            assert_eq!(
+                prune_with(&cache, &target, window, now, |_| Ok(true)),
+                Pruned::default(),
+                "{linked}"
+            );
+            assert_eq!(units(&profile).len(), 2, "{linked}");
+            assert!(!record.exists(), "{linked}: the target is not watched");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_builds_stay_when_part_of_the_profile_is_linked_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tagged_target(dir.path());
+        let profile = target.join("debug");
+        assert!(preview_superseded(&target, 1).units > 0);
+        let before = remaining(&profile);
+        link_out(&profile, "deps", &dir.path().join("shared"));
+
+        assert_eq!(preview_superseded(&target, 1), Pruned::default());
+        assert_eq!(
+            prune_superseded(&dir.path().join("cache"), &target, 1),
+            Pruned::default()
+        );
+        assert_eq!(remaining(&profile), before);
     }
 
     #[test]
@@ -1701,11 +1830,11 @@ mod tests {
         let profile = target.join("debug");
         per_unit_profile(&profile);
         set_times(&target, ago(60));
-        sweep(&target, None, || true);
+        sweep(profiles(&target), None, || true);
         let used = unit_named(&profile, NEW);
         read_now(&used);
         let armed = ago(40);
-        let (pruned, complete) = sweep(&target, Some(armed), || false);
+        let (pruned, complete) = sweep(profiles(&target), Some(armed), || false);
         assert_eq!((pruned.units, pruned.used, complete), (1, 1, false));
         assert!(
             used_since(&used.fingerprint(), armed),
@@ -1753,6 +1882,52 @@ mod tests {
         assert_eq!(units(&profile), vec![used]);
     }
 
+    /// The incremental directory of a profile any build holds is never held,
+    /// and neither is one outside a Cargo profile, which gets no lock files.
+    #[test]
+    fn only_an_idle_cargo_profiles_incremental_directory_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(outside.join("incremental")).unwrap();
+        assert!(hold_incremental(&outside.join("incremental")).is_none());
+        assert!(!outside.join(".cargo-lock").exists());
+        assert!(hold_incremental(Path::new("/")).is_none());
+
+        let profile = dir.path().join("debug");
+        let incremental = profile.join("incremental");
+        std::fs::create_dir_all(&incremental).unwrap();
+        std::fs::write(profile.join(".cargo-lock"), "").unwrap();
+        for name in LOCKS {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(profile.join(name))
+                .unwrap();
+            lock.lock().unwrap();
+            assert!(hold_incremental(&incremental).is_none(), "{name}");
+            // A fork elsewhere in the suite can hold a duplicate past the drop.
+            lock.unlock().unwrap();
+        }
+        let held = hold_incremental(&incremental).expect("an idle profile is held");
+        assert!(hold(&profile).is_none(), "the guard holds Cargo's locks");
+        drop(held);
+        assert!(hold(&profile).is_some());
+    }
+
+    #[test]
+    fn an_incremental_directory_in_a_separate_build_directory_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let incremental = profile.join("incremental");
+        std::fs::create_dir_all(&incremental).unwrap();
+        let build = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        build.lock().unwrap();
+        assert!(hold_incremental(&incremental).is_none(), "a build runs");
+        build.unlock().unwrap();
+        assert!(hold_incremental(&incremental).is_some());
+    }
+
     #[test]
     fn a_profile_a_build_holds_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1767,14 +1942,14 @@ mod tests {
                 .open(profile.join(name))
                 .unwrap();
             lock.lock().unwrap();
-            let (pruned, complete) = sweep(dir.path(), Some(ago(5)), || true);
+            let (pruned, complete) = sweep(profiles(dir.path()), Some(ago(5)), || true);
             assert_eq!(pruned, Pruned::default(), "{name}");
             assert!(!complete, "a held profile is reported: {name}");
             assert_eq!(units(&profile).len(), 2);
             // A fork elsewhere in the suite can hold a duplicate past the drop.
             lock.unlock().unwrap();
         }
-        let (pruned, complete) = sweep(dir.path(), Some(ago(5)), || true);
+        let (pruned, complete) = sweep(profiles(dir.path()), Some(ago(5)), || true);
         assert_eq!((pruned.units, complete), (2, true));
     }
 
@@ -1827,6 +2002,107 @@ mod tests {
             assert_eq!(units(&ordered[0]), vec![used]);
             assert!(units(&ordered[1]).is_empty());
         }
+    }
+
+    /// `target` with units in `debug`, and `target/wasm` with units in
+    /// `debug` and `<triple>/debug`, both armed 40 days ago.
+    fn nested_targets_armed(cache: &Path, target: &Path) -> (PathBuf, [PathBuf; 3]) {
+        let wasm = target.join("wasm");
+        let profiles = [
+            target.join("debug"),
+            wasm.join("debug"),
+            wasm.join("wasm32-unknown-unknown/debug"),
+        ];
+        for profile in &profiles {
+            per_unit_profile(profile);
+        }
+        set_times(target, ago(60));
+        let window = Duration::from_secs(30 * DAY);
+        judge(cache, target, window, ago(40));
+        judge(cache, &wasm, window, ago(40));
+        (wasm, profiles)
+    }
+
+    #[test]
+    fn a_target_inside_another_is_judged_once_by_its_own_record() {
+        for outer_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("cache");
+            let target = dir.path().join("target");
+            let (wasm, profiles) = nested_targets_armed(&cache, &target);
+            for profile in &profiles {
+                read_now(&unit_named(profile, NEW));
+            }
+            let order = if outer_first {
+                [(&target, 1), (&wasm, 2)]
+            } else {
+                [(&wasm, 2), (&target, 1)]
+            };
+            let window = Duration::from_secs(30 * DAY);
+            let now = SystemTime::now();
+            for (judged, units) in order {
+                let expected = preview(&cache, judged, window, now);
+                assert_eq!((expected.units, expected.used), (units, units));
+                assert_eq!(judge(&cache, judged, window, now), expected);
+            }
+            for profile in &profiles {
+                assert_eq!(units(profile), vec![unit_named(profile, NEW)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_is_unused_only_while_the_ones_inside_it_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("target");
+        let (wasm, profiles) = nested_targets_armed(&cache, &target);
+        // One armed on its own that holds no unit says nothing.
+        std::fs::create_dir_all(target.join("empty")).unwrap();
+        write_armed(&armed_record(&cache, &target.join("empty")), ago(1)).unwrap();
+        let outer = read_armed(&armed_record(&cache, &target));
+        assert_eq!(unused_since(&cache, &target), outer);
+
+        // Three levels down, only the inner target sees this one.
+        read_now(&unit_named(&profiles[2], NEW));
+        assert_eq!(unused_since(&cache, &target), None);
+        read_now(&unit_named(&profiles[1], NEW));
+
+        // Judging the inner target arms it again: used at some point before.
+        judge(&cache, &wasm, Duration::from_secs(30 * DAY), ago(5));
+        let inner = read_armed(&armed_record(&cache, &wasm));
+        assert!(inner > outer);
+        assert_eq!(unused_since(&cache, &target), inner);
+
+        // Watching the outer one leaves the inner one's reads alone.
+        read_now(&unit_named(&profiles[1], NEW));
+        let shows = |_: &Path| -> std::io::Result<bool> { Ok(true) };
+        watch_with(&cache, &target, ago(3), ago(4), shows, write_armed);
+        assert_eq!(read_armed(&armed_record(&cache, &wasm)), inner);
+        assert_eq!(unused_since(&cache, &wasm), None);
+
+        // The outer target may hold no unit of its own.
+        judge(&cache, &wasm, Duration::from_secs(DAY), ago(1));
+        std::fs::remove_dir_all(&profiles[0]).unwrap();
+        assert_eq!(
+            unused_since(&cache, &target),
+            read_armed(&armed_record(&cache, &wasm))
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_arming_leaves_no_older_record_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("target");
+        let (wasm, profiles) = nested_targets_armed(&cache, &target);
+        let used = unit_named(&profiles[1], NEW);
+        read_now(&used);
+        let window = Duration::from_secs(30 * DAY);
+        let now = SystemTime::now();
+        judge_with(&cache, &wasm, window, now, write_nothing);
+        assert_eq!(judge(&cache, &target, window, now), Pruned::default());
+        assert_eq!(units(&profiles[1]), vec![used]);
     }
 
     #[cfg(unix)]
